@@ -48,24 +48,51 @@ export function collectFromFileList(list: FileList | File[]): CollectedFiles {
   return out;
 }
 
+/**
+ * Files of a dropped folder that are opened at the same time. Each open is a round trip in the
+ * browser; measured in Chromium, more than this at once gains little.
+ */
+export const PARALLEL_READS = 32;
+
 export async function collectFromDataTransfer(dt: DataTransfer): Promise<CollectedFiles> {
+  // The items can only be read during the drop event, so this must happen before the first await.
   const entries = Array.from(dt.items)
     .map((item) => item.webkitGetAsEntry?.())
     .filter((e): e is FileSystemEntry => !!e);
   if (entries.length === 0) return collectFromFileList(dt.files);
 
+  // Folders are walked in order, one entry at a time, while up to PARALLEL_READS files are opened.
+  // `found` keeps the opened files and the folders that could not be listed in walk order;
+  // one without a blob could not be read.
   const out = emptySelection();
+  const found: Promise<{ name: string; blob?: File }>[] = [];
+  const reading = new Set<Promise<File | undefined>>();
+  let taken = 0; // files opened successfully
+
+  const open = async (entry: FileSystemFileEntry, name: string): Promise<void> => {
+    // A file is opened only if it stays within MAX_FILES even when every read in flight succeeds.
+    // Otherwise wait: a read that fails frees its place, so the outcome is the same as one by one.
+    while (reading.size > 0 && (reading.size >= PARALLEL_READS || taken + reading.size >= MAX_FILES)) await Promise.race(reading);
+    if (taken >= MAX_FILES) return void out.overLimit.push(name);
+    // A file that cannot be read (removed meanwhile, no permission) is listed, not fatal.
+    const read = new Promise<File>((resolve, reject) => entry.file(resolve, reject)).then(
+      (file) => {
+        taken++;
+        return file;
+      },
+      () => undefined,
+    );
+    reading.add(read);
+    void read.then(() => reading.delete(read));
+    found.push(read.then((blob) => ({ name, blob })));
+  };
+
   const walk = async (entry: FileSystemEntry, path: string): Promise<void> => {
     const name = path ? `${path}/${entry.name}` : entry.name;
     if (entry.isFile) {
       // Decided by name first: files that are not imported are never opened.
       if (!accept(entry.name)) return void out.skipped.push(name);
-      if (out.files.length >= MAX_FILES) return void out.overLimit.push(name);
-      // A file that cannot be read (removed meanwhile, no permission) is listed, not fatal.
-      const file = await new Promise<File>((resolve, reject) => (entry as FileSystemFileEntry).file(resolve, reject)).catch(() => undefined);
-      if (file) out.files.push({ name, blob: file });
-      else out.unreadable.push(name);
-      return;
+      return open(entry as FileSystemFileEntry, name);
     }
     if (entry.isDirectory) {
       const reader = (entry as FileSystemDirectoryEntry).createReader();
@@ -73,7 +100,7 @@ export async function collectFromDataTransfer(dt: DataTransfer): Promise<Collect
       for (;;) {
         const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject)).catch(() => undefined);
         if (!batch) {
-          out.unreadable.push(`${name}/`); // the rest of this folder could not be listed
+          found.push(Promise.resolve({ name: `${name}/` })); // the rest of this folder could not be listed
           break;
         }
         if (batch.length === 0) break;
@@ -82,6 +109,11 @@ export async function collectFromDataTransfer(dt: DataTransfer): Promise<Collect
     }
   };
   for (const entry of entries) await walk(entry, "");
+
+  for (const { name, blob } of await Promise.all(found)) {
+    if (blob) out.files.push({ name, blob });
+    else out.unreadable.push(name);
+  }
   return out;
 }
 
