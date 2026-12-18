@@ -12,6 +12,7 @@
 
 mod commands;
 mod engine;
+mod export;
 
 use std::collections::HashMap;
 
@@ -28,7 +29,14 @@ const LIBRAW_WORKER: &str = "/vendor/libraw/worker.js";
 pub fn run() {
     tauri::Builder::default()
         .manage(Engines::default())
-        .invoke_handler(tauri::generate_handler![commands::open_photo, commands::preview_pixels, commands::render_preview, commands::engine_info])
+        .invoke_handler(tauri::generate_handler![
+            commands::open_photo,
+            commands::preview_pixels,
+            commands::render_preview,
+            commands::prepare_export,
+            commands::export_photo,
+            commands::engine_info
+        ])
         .on_window_event(|window, event| {
             if let WindowEvent::Destroyed = event {
                 window.state::<Engines>().remove(window.label());

@@ -9,6 +9,8 @@ use pe_develop::LinearImage;
 use pe_raw::{decode_image, decode_raw, OpenOptions};
 use serde::Serialize;
 
+use crate::export::ExportRequest;
+
 /// Up to this preview size RAW files are decoded at half size (2×2 binning instead of
 /// demosaicing): about four times faster and ample for the screen. Same rule as the web app's
 /// `decodeForDevelop` (src/modules/import/decode.ts).
@@ -36,41 +38,57 @@ pub struct OpenedPhoto {
     pub decode_ms: f64,
 }
 
+/// A photo decoded at the size a caller asked for.
+pub struct Decoded {
+    pub image: LinearImage,
+    /// RAW or not, and the full resolution of which `image` may be a downscaled copy.
+    pub context: RenderContext,
+    pub opened: OpenedPhoto,
+}
+
+/// Decodes `bytes` to at most `max_size` pixels on the long side (`None`: full resolution).
+/// Half-size decoding and the downscaled size follow the web app's `decodeForDevelop`, so the
+/// page gets the same image size from either decoder.
+pub fn decode(bytes: &[u8], kind: PhotoKind, max_size: Option<u32>) -> Result<Decoded, String> {
+    let max_size = max_size.map(|s| s.max(1));
+    let half_size = kind == PhotoKind::Raw && max_size.is_some_and(|s| s <= HALF_SIZE_LIMIT);
+    let photo = match kind {
+        PhotoKind::Raw => decode_raw(bytes, OpenOptions { half_size }),
+        PhotoKind::Image => decode_image(bytes),
+    }
+    .map_err(|e| e.to_string())?;
+    let scale = if half_size { 2 } else { 1 };
+    let (width, height) = (photo.image.width * scale, photo.image.height * scale);
+    let image = match max_size {
+        Some(size) => box_downscale(photo.image, size),
+        None => photo.image,
+    };
+    let opened = OpenedPhoto {
+        width,
+        height,
+        preview_width: image.width,
+        preview_height: image.height,
+        make: photo.info.make,
+        model: photo.info.model,
+        decode_ms: photo.decode_ms,
+    };
+    let context = RenderContext { full_width: width, full_height: height, ..RenderContext::new(photo.is_raw, image.width, image.height) };
+    Ok(Decoded { image, context, opened })
+}
+
 #[derive(Default)]
 pub struct Session {
     renderer: PreviewRenderer,
+    /// Settings of this window's next export, from `prepare_export`.
+    pub pending_export: Option<ExportRequest>,
 }
 
 impl Session {
     /// Decodes `bytes` and keeps a preview of at most `max_size` pixels on the long side
-    /// (`None`: full resolution). Replaces the previous photo. Half-size decoding and the
-    /// preview size follow the web app's `decodeForDevelop`, so Develop gets the same image size
-    /// from either decoder.
+    /// (`None`: full resolution) for rendering. Replaces the previous photo.
     pub fn open(&mut self, bytes: &[u8], kind: PhotoKind, max_size: Option<u32>) -> Result<OpenedPhoto, String> {
-        let max_size = max_size.map(|s| s.max(1));
-        let half_size = kind == PhotoKind::Raw && max_size.is_some_and(|s| s <= HALF_SIZE_LIMIT);
-        let photo = match kind {
-            PhotoKind::Raw => decode_raw(bytes, OpenOptions { half_size }),
-            PhotoKind::Image => decode_image(bytes),
-        }
-        .map_err(|e| e.to_string())?;
-        let scale = if half_size { 2 } else { 1 };
-        let (width, height) = (photo.image.width * scale, photo.image.height * scale);
-        let preview = match max_size {
-            Some(size) => box_downscale(photo.image, size),
-            None => photo.image,
-        };
-        let opened = OpenedPhoto {
-            width,
-            height,
-            preview_width: preview.width,
-            preview_height: preview.height,
-            make: photo.info.make,
-            model: photo.info.model,
-            decode_ms: photo.decode_ms,
-        };
-        let context = RenderContext { full_width: width, full_height: height, ..RenderContext::new(photo.is_raw, preview.width, preview.height) };
-        self.renderer.set_source(preview, context);
+        let Decoded { image, context, opened } = decode(bytes, kind, max_size)?;
+        self.renderer.set_source(image, context);
         Ok(opened)
     }
 
