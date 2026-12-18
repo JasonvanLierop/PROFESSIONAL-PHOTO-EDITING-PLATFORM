@@ -78,7 +78,7 @@ blocked** from this environment, so model cards there could not be read: those r
 | PNG, TIFF 8/16-bit/float | [image](https://crates.io/crates/image) 0.25 (in use) → [png](https://crates.io/crates/png), [tiff](https://crates.io/crates/tiff) | MIT OR Apache-2.0 / MIT | Replaces our `lib/tiff.ts`, `tiffWriter.ts`, PNG encoder | M2 |
 | JPEG decode | [zune-jpeg](https://crates.io/crates/zune-jpeg) (already inside `image`) | MIT OR Apache-2.0 OR Zlib | | M2 |
 | JPEG encode | [jpeg-encoder](https://crates.io/crates/jpeg-encoder) (default), [mozjpeg-rs](https://crates.io/crates/mozjpeg-rs) for smaller files | (MIT OR Apache-2.0) AND IJG / BSD-3-Clause | mozjpeg-rs is pure Rust (no mozjpeg-sys in its dependencies), very young (0.10, Dec 2026): benchmark before switching. `jpegli` crate is stale (2024) | M2 |
-| WebP lossy + lossless | [image-webp](https://crates.io/crates/image-webp) | MIT OR Apache-2.0 | Pure Rust, encoder now does lossy **and** lossless (README) — no libwebp needed | M2 |
+| WebP encode | libwebp via [libwebp-sys](https://crates.io/crates/libwebp-sys) (in use); decode [image-webp](https://crates.io/crates/image-webp) | BSD-3-Clause (+ WebM patent grant) / MIT; MIT OR Apache-2.0 | T29: image-webp's lossy encoder (no segments or RD optimisation, fixed loop filter) needed 1.6–1.9× the bytes of libwebp for the same SSIMULACRA2 on a real photo; libwebp with the browsers' settings gives the web app's exact bitstream | M2 |
 | AVIF | encode [ravif](https://crates.io/crates/ravif) + rav1e; decode [rav1d](https://crates.io/crates/rav1d) (+ [yuv](https://crates.io/crates/yuv)) | BSD-3 / BSD-2 / BSD-2 / BSD-3 OR Apache | **Trap:** `zenavif` (used by RapidRAW) is **AGPL-3.0 or commercial** | M2+ |
 | JPEG XL | decode [jxl-oxide](https://crates.io/crates/jxl-oxide) (or [jxl](https://crates.io/crates/jxl) = libjxl's Rust decoder, BSD-3); encode [jixel](https://crates.io/crates/jixel) | MIT OR Apache-2.0 / BSD-3 OR Apache-2.0 | **Traps:** `jpegxl-rs` is **GPL-3.0**; `jxl-encoder` is **AGPL-3.0 or commercial** | M2+ |
 | HEIC/HEIF | Decode via the OS (ImageIO on Apple, Android `ImageDecoder`), fallback [heic-rs](https://crates.io/crates/heic-rs) | MIT OR Apache-2.0 | **Patent risk** (HEVC pools) is a legal question for the owner; libheif is LGPL; on Windows the HEVC codec extension is a paid Store item, which breaks "costs nothing" → pure-Rust fallback needed there. Export HEIC: not planned | M2+ |
@@ -174,7 +174,7 @@ training-data terms in [LICENSES.md](LICENSES.md) before adding a model.
 | Catalogue | rusqlite bundled + FTS5 | Proven, local, same everywhere | M4 |
 | XMP | quick-xml + ported TS mapping; craft-metadata for merge | Lightroom mapping is our own domain knowledge | M2/M4 |
 | EXIF | kamadak-exif (read), little_exif + img-parts (write) | Mature, permissive | M2 |
-| Codecs | image/png/tiff, jpeg-encoder, image-webp, ravif/rav1d, jxl-oxide/jixel | All pure Rust and permissive; avoid zenavif/jxl-encoder/jpegxl-rs | M2 |
+| Codecs | image/png/tiff, jpeg-encoder, libwebp (encode), ravif/rav1d, jxl-oxide/jixel | Permissive, pure Rust except libwebp (C, the browsers' WebP encoder); avoid zenavif/jxl-encoder/jpegxl-rs | M2 |
 | Colour | moxcms | Pure Rust, writes ICC profiles | M2 |
 | Resize | fast_image_resize | SIMD, no reason to write our own | M2 |
 | Lens | Own evaluator + Lensfun DB download | Library LGPL; DB CC-BY-SA | M3 |

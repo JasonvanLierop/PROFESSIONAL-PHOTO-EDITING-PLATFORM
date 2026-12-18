@@ -12,7 +12,7 @@ serde.workspace = true
 bytemuck.workspace = true
 fast_image_resize = "6.2"
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
-image-webp = "0.2.5"
+libwebp-sys = { version = "0.14.5", default-features = false, features = ["std"] }
 png = "0.18.1"
 tiff = { version = "0.11.3", default-features = false, features = ["deflate"] }
 moxcms = { version = "0.9.3", default-features = false }

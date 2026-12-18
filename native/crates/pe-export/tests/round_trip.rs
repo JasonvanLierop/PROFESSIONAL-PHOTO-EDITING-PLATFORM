@@ -135,6 +135,64 @@ fn lossy_formats_stay_close_and_quality_matters() {
     }
 }
 
+/// Payload of the first JPEG marker segment for which `wanted` is true, searched up to the scan.
+fn jpeg_segment(bytes: &[u8], wanted: impl Fn(u8, &[u8]) -> bool) -> &[u8] {
+    let mut at = 2;
+    while bytes[at] == 0xff && bytes[at + 1] != 0xda {
+        let length = u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
+        let payload = &bytes[at + 4..at + 2 + length];
+        if wanted(bytes[at + 1], payload) {
+            return payload;
+        }
+        at += 2 + length;
+    }
+    panic!("JPEG segment not found");
+}
+
+#[test]
+fn jpeg_is_encoded_like_the_browser() {
+    let image = rendered(64, 40);
+    let encode = |quality| export_image(image.clone(), &ExportSettings { quality, ..settings(ExportFormat::Jpeg) }, &PhotoMetadata::default()).unwrap().bytes;
+    // Chromium's canvas encoder: 4:2:0 chroma (luma sampled 2 × 2) below quality 100, 4:4:4 at 100.
+    for (quality, luma_sampling) in [(1.0, 0x22), (60.0, 0x22), (90.0, 0x22), (99.0, 0x22), (100.0, 0x11)] {
+        let bytes = encode(quality);
+        let frame = jpeg_segment(&bytes, |marker, _| marker == 0xc0);
+        assert_eq!(frame[5], 3, "three components");
+        assert_eq!([frame[7], frame[10], frame[13]], [luma_sampling, 0x11, 0x11], "quality {quality}: sampling factors");
+    }
+    // libjpeg's quality scaling of the Annex K tables: cjpeg's well-known quality 75 luma table
+    // (zigzag order), and all ones at 100.
+    let luma_table = |bytes: &[u8]| jpeg_segment(bytes, |marker, payload| marker == 0xdb && payload[0] == 0)[1..65].to_vec();
+    assert_eq!(luma_table(&encode(75.0))[..8], [8, 6, 6, 7, 6, 5, 8, 7]);
+    assert!(luma_table(&encode(100.0)).iter().all(|&q| q == 1));
+}
+
+/// Chunk names of a WebP file, in order; checks that the RIFF sizes add up.
+fn webp_chunks(bytes: &[u8]) -> Vec<String> {
+    let le32 = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    assert!(bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" && le32(4) == bytes.len() - 8);
+    let mut chunks = Vec::new();
+    let mut at = 12;
+    while at < bytes.len() {
+        chunks.push(String::from_utf8_lossy(&bytes[at..at + 4]).into_owned());
+        at += 8 + le32(at + 4).next_multiple_of(2);
+    }
+    assert_eq!(at, bytes.len(), "chunks fill the file");
+    chunks
+}
+
+#[test]
+fn webp_is_encoded_like_the_browser() {
+    let image = rendered(64, 40);
+    let encode = |quality| export_image(image.clone(), &ExportSettings { quality, ..settings(ExportFormat::Webp) }, &metadata()).unwrap().bytes;
+    // Lossy (VP8) below quality 100 and lossless (VP8L) at 100, as browsers call libwebp.
+    assert_eq!(webp_chunks(&encode(90.0)), ["VP8X", "ICCP", "VP8 ", "EXIF", "XMP "]);
+    let lossless = encode(100.0);
+    assert_eq!(webp_chunks(&lossless), ["VP8X", "ICCP", "VP8L", "EXIF", "XMP "]);
+    let png = export_image(image, &settings(ExportFormat::Png), &metadata()).unwrap().bytes;
+    assert_eq!(image::load_from_memory(&lossless).unwrap().to_rgb8(), image::load_from_memory(&png).unwrap().to_rgb8(), "quality 100 is lossless");
+}
+
 #[test]
 fn metadata_modes() {
     for format in FORMATS {
