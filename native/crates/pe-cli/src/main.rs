@@ -121,7 +121,8 @@ fn run(a: Args) -> Result<(), String> {
         out.rgba8
     };
     let output = a.output.ok_or("render needs -o out.png")?;
-    image::save_buffer(&output, &rgba, image.width, image.height, image::ColorType::Rgba8).map_err(|e| e.to_string())?;
+    let (width, height) = params.output_size();
+    image::save_buffer(&output, &rgba, width, height, image::ColorType::Rgba8).map_err(|e| e.to_string())?;
     println!("wrote {}", output.display());
     Ok(())
 }

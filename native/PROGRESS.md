@@ -23,8 +23,8 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 | T1 | Tauri 2 shell (`src-tauri/`) around the static export of the UI; local-only build (`BUILD_TARGET=local`: no billing/sync/cloud AI); CSP incl. workers | M1 | agent | done: Linux .deb/.rpm/AppImage build, WebDriver smoke test (`npm run test:tauri`) passes incl. RAW import; Android blocked here (dl.google.com); steps per platform in `src-tauri/README.md` |
 | T2 | Colour mixer, B&W, point colour, grading, calibration, vignette, grain, all 9 profiles in pe-develop (CPU + WGSL) | M3 | agent | done: 54 golden cases, CPU vs TS max diff 0, GPU vs CPU ≤ 7.2e-6 |
 | T9 | Clarity, texture, sharpening, noise reduction, dehaze in pe-develop (`src/pipeline.rs` splits passes only where a blur needs the whole image) | M3 | agent | done: 72 golden cases + filter tests, CPU vs TS max diff 0, GPU vs CPU ≤ 2.7e-6; `GpuRenderer::render` is now `&mut self` |
-| T10 | Crop and geometry/optics (output size ≠ source size; asserts in gpu.rs mark the hook) | M3 | agent | in progress (with T11) |
-| T11 | Web app bug found by T2: `profileAmount` is used before clamping in profiles.ts (`resolveEffectiveSettings`); fix in TS, regenerate golden data (the Rust test then fails on purpose: fix Rust the same way) | M3 | agent | in progress (T10 agent) |
+| T10 | Crop, straighten, Transform (homography), lens distortion, lens vignetting, manual CA in pe-develop (CPU + WGSL); every later pass runs at crop size | M3 | agent | done: 88 golden cases CPU vs TS diff 0; GPU vs CPU ≤ 2.3e-5 (f32 source positions); 1200×800 all-geometry test bytes within ±1; real CR3 GPU vs CPU ≤ 1 code value |
+| T11 | Web app bug: `profileAmount` used before clamping (`resolveEffectiveSettings`) | M3 | agent | done: fixed in TS (+ tests) and Rust; golden cases cover both ends |
 | T3 | Reuse research → [docs/REUSE.md](../docs/REUSE.md) | all | agent | done |
 | T4 | Verify the Swift app on a Mac (owner, later) or a macOS CI runner (blocked: runner not acquired) | A | owner | blocked |
 | T5 | Linux CI for the Rust core (`native-linux.yml`): tests incl. GPU on llvmpipe, clippy, FFI smoke | M1 | boss | done: Actions works on Linux; only macOS runners are not acquired. Rust pinned to 1.97.0 (`native/rust-toolchain.toml`) after CI's newer clippy failed |
@@ -36,7 +36,11 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 | T19 | `next build` runs out of memory (11 GB) when `native/target`, `src-tauri/target` or `.claude/worktrees` are inside the tree: exclude them in next.config.ts / tsconfig / tracing; combine with T14 (drop cloud libs from the local bundle) | M1 | agent | in progress |
 | T20 | Native engine on Android: Tauri cannot pass raw request bodies there; use a Channel/chunked transfer or a custom URI scheme, so Android also decodes with LibRaw 0.23 | M2 | agent | todo |
 | T21 | Robustness: decode limits for untrusted files (image crate `Limits`, LibRaw memory caps), fuzz pe-raw open with cargo-fuzz; native LibRaw no longer has the WASM sandbox | G13 | agent | todo |
-| T22 | Use `render_preview` for Develop in the app once pe-develop covers crop and masks (after T10); then Develop runs fully on the Rust GPU engine | M3 | agent | todo |
+| T22 | Use `render_preview` for Develop in the app once pe-develop covers masks (T23); then Develop runs fully on the Rust GPU engine | M3 | agent | todo |
+| T23 | Masks / local adjustments in pe-develop: linear + radial gradients, brush, range masks (luminance/colour), mask combinations; AI masks enter as rasters from the UI until M5 | M3 | agent | in progress |
+| T24 | Creative effects in pe-develop: glow, halation, soft focus, light leak, flare, duotone, tilt-shift | M3 | agent | todo |
+| T25 | Auto white balance and auto CA (`measureLateralCa`) in Rust | M3 | agent | todo |
+| T26 | Retouch (heal/clone) and background (subject keep/replace/blur) in Rust | M3/M5 | agent | todo |
 | T17 | Expose the new develop settings (detail, effects, colour, grading, …) through pe-ffi `Adjustments`, or better: accept the DevelopSettings JSON like pe-cli | M2 | agent | todo |
 | T18 | Faster GPU blurs: workgroup shared memory, separable passes, half-precision intermediates; target < 16 ms per 2560 px frame on a real GPU | G2 | agent | todo |
 | T16 | After the first app-apple run, commit the generated `src-tauri/gen/apple`; drop the unneeded Android `INTERNET` permission if the local app works without it | M1 | boss | todo |
@@ -92,6 +96,11 @@ One entry per finished task: what went well, what not, what changes.
   CI disproved within the hour; reverting it kept `unsafe` out. Verify a fix on the failing target
   before calling it fixed.
 
+- **T10 + T11 (geometry, profile fix).** Exact operation order again gave CPU diff 0. f32 source
+  positions limit GPU precision to ~size × 6e-8 px; an identity fast path keeps non-geometry
+  renders exact. Combining two tasks that both regenerate golden data in one agent avoided a
+  merge conflict on develop.json: keep doing that.
+
 ## Phase A details
 
 ## Goal of phase A (go/no-go)
@@ -116,10 +125,11 @@ wgpu/WGSL on the GPU), and show it in a SwiftUI window on a Mac with sliders, fa
 
 ## Supported settings (so far)
 
-White balance (temperature, tint), light, parametric + point tone curves, vibrance, saturation,
-colour mixer, point colour, black & white, colour grading, calibration, vignette, grain, all 9
-profiles (look, RAW base contrast, amount). Any other setting that differs from the web app's
-defaults is listed by `pe_develop::settings::unsupported_settings` (never silently ignored).
+Everything global: white balance (as shot / presets / custom), light, tone curves, colour, colour
+mixer, point colour, B&W, colour grading, calibration, all 9 profiles, effects (clarity, texture,
+dehaze, vignette, grain), detail (sharpening, noise reduction), crop, straighten, Transform,
+lens distortion, lens vignetting, manual CA. Not yet: masks (T23), creative effects (T24), auto
+white balance and auto CA (T25), retouch and background (T26).
 
 ## How to run
 

@@ -2,6 +2,7 @@ pub mod color;
 pub mod cpu;
 pub mod gpu;
 pub mod curve;
+pub mod geometry;
 pub mod params;
 pub mod pipeline;
 pub mod preview;

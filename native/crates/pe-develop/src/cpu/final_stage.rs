@@ -9,7 +9,7 @@ use crate::params::RenderParams;
 /// Roundness 0 follows the frame's aspect (ellipse), +1 is a circle, -1 approaches a rounded
 /// rectangle.
 pub fn vignette_shape(p: &RenderParams, x: u32, y: u32) -> f64 {
-    let (w, h) = (p.out_width as f64, p.out_height as f64);
+    let (w, h) = (p.geometry.out_width as f64, p.geometry.out_height as f64);
     let qx = (((x as f64 + 0.5) / w - 0.5) * 2.0).abs();
     let qy = (((y as f64 + 0.5) / h - 0.5) * 2.0).abs();
     let ax = 1.0 + (w / h - 1.0) * p.vignette_roundness.max(0.0);

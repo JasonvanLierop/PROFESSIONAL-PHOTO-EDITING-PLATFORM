@@ -16,7 +16,8 @@ use crate::params::RenderParams;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum Stage {
-    /// White balance, exposure, calibration (linear → encoded).
+    /// Geometry resampling (crop, perspective, lens corrections), then white balance, exposure
+    /// and calibration (linear → encoded). Every later pass works at the output (crop) size.
     Linear = 0,
     /// Dehaze and the tone LUT.
     Tone = 1,

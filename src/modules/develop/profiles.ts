@@ -1,4 +1,14 @@
-import { clampSettings, cloneSettings, getPath, leafPaths, setPath, type DeepPartial, type DevelopSettings } from "./settings";
+import {
+  clamp,
+  clampSettings,
+  cloneSettings,
+  getPath,
+  leafPaths,
+  RANGES,
+  setPath,
+  type DeepPartial,
+  type DevelopSettings,
+} from "./settings";
 
 /**
  * Colour profiles.
@@ -134,7 +144,10 @@ export function resolveEffectiveSettings(
   isRaw: boolean,
 ): { effective: DevelopSettings; baseContrast: number } {
   const profile = findProfile(settings.profile);
-  const amount = settings.profileAmount / 100;
+  // Clamped like every slider, so an out-of-range amount (e.g. from an old or edited sidecar)
+  // cannot push the look beyond what the Amount slider allows.
+  const { min, max } = RANGES.profileAmount;
+  const amount = (Number.isFinite(settings.profileAmount) ? clamp(settings.profileAmount, min, max) : 0) / 100;
   const effective = cloneSettings(settings);
   for (const path of leafPaths(profile.look)) {
     const delta = getPath(profile.look, path);
@@ -153,6 +166,6 @@ export function resolveEffectiveSettings(
       setPath(effective, path, delta);
     }
   }
-  const baseContrast = isRaw ? profile.rawContrast * Math.min(amount, 2) : 0;
+  const baseContrast = isRaw ? profile.rawContrast * amount : 0;
   return { effective: clampSettings(effective), baseContrast };
 }

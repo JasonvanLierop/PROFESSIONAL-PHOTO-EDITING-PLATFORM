@@ -18,6 +18,7 @@ fn every_golden_case_matches() {
     for case in &golden.cases {
         let params = build_render_params(&case.settings(), &case.context(&golden));
         let out = render_cpu(&image, &params, ColorSpace::Srgb);
+        assert_eq!((out.width, out.height), (case.width, case.height), "{}: output size", case.name);
         let (de, ie) = common::max_diff(&out.encoded, &case.encoded);
         let (ds, is) = common::max_diff(&out.output, &case.srgb);
         println!("{:<28} encoded max diff {de:.2e}  sRGB max diff {ds:.2e}", case.name);
@@ -31,7 +32,8 @@ fn the_cases_actually_change_the_photo() {
     // Guards against a golden file where every case renders the same picture.
     let golden = common::load();
     let default = &golden.cases.iter().find(|c| c.name == "default").unwrap().srgb;
-    for case in golden.cases.iter().filter(|c| c.name != "default") {
+    // A crop changes the size, which the CPU test checks; compare the cases of the same size.
+    for case in golden.cases.iter().filter(|c| c.name != "default" && (c.width, c.height) == (golden.width, golden.height)) {
         let (d, _) = common::max_diff(default, &case.srgb);
         assert!(d > 0.02, "{} looks like the default render", case.name);
     }

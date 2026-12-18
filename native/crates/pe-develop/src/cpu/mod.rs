@@ -1,8 +1,9 @@
 //! CPU reference renderer: the specification the GPU renderer must match. Port of
-//! `src/modules/develop/pipeline/cpuRenderer.ts` and `pixelOps.ts`: linear stage (white balance,
-//! exposure, calibration), noise reduction, tone (dehaze, tone LUT), colour stage (clarity,
-//! texture, colour adjustments), final stage (sharpening, vignette, grain) and the output
-//! transform. See pipeline.rs for how the blur passes split the per-pixel stages.
+//! `src/modules/develop/pipeline/cpuRenderer.ts` and `pixelOps.ts`: geometry resampling (crop,
+//! perspective, lens corrections), linear stage (white balance, exposure, calibration), noise
+//! reduction, tone (dehaze, tone LUT), colour stage (clarity, texture, colour adjustments), final
+//! stage (sharpening, vignette, grain) and the output transform. See pipeline.rs for how the blur
+//! passes split the per-pixel stages.
 //!
 //! Like the TypeScript renderer, every stage stores its result as f32 (the TS pipeline keeps
 //! images in Float32Arrays between passes), so both give the same values.
@@ -11,6 +12,7 @@ mod color_stage;
 pub mod dehaze;
 pub mod filters;
 mod final_stage;
+mod geometry;
 mod noise;
 mod noise_reduction;
 mod point_color;
@@ -25,6 +27,7 @@ use crate::tone_lut::{sample_lut, MASTER_DOMAIN};
 use crate::{f32r, LinearImage};
 use dehaze::{dark_channel, dehaze, estimate_atmosphere, stats_proxy, NO_ATMOSPHERE, STATS_PROXY_SIZE};
 use filters::{blurred_luma, ReducedPlane};
+use geometry::resampler;
 use noise_reduction::noise_reduction;
 
 /// Encoded working-space RGB between two passes, 3 floats per pixel, row-major.
@@ -152,11 +155,11 @@ pub struct CpuOutput {
     pub output: Vec<f32>,
 }
 
-/// Renders the supported pipeline on the CPU, on all available cores.
-/// Crop is not ported yet: the output size in `p` must be the source size.
+/// Renders the supported pipeline on the CPU, on all available cores. `p` must have been built
+/// for the size of `src`; the output has the crop's size (`p.output_size()`).
 pub fn render_cpu(src: &LinearImage, p: &RenderParams, output_space: ColorSpace) -> CpuOutput {
-    assert_eq!((p.out_width, p.out_height), (src.width, src.height), "render params were built for another image size");
-    let (w, h) = (src.width, src.height);
+    p.assert_source_size(src.width, src.height);
+    let (w, h) = p.output_size();
     let mut planes = BlurPlanes {
         atmosphere: if p.dehaze != 0.0 { estimate_atmosphere(&stats_proxy(src, STATS_PROXY_SIZE), &p.linear_matrix) } else { NO_ATMOSPHERE },
         dark: None,
@@ -166,7 +169,8 @@ pub fn render_cpu(src: &LinearImage, p: &RenderParams, output_space: ColorSpace)
     };
     let to_output = conversion_matrix(ColorSpace::Rec2020, output_space);
     let segments = p.segments();
-    // The output of the previous segment; None before the first one (which reads the source).
+    let resample = resampler(src, &p.geometry);
+    // The output of the previous segment; None before the first one (which resamples the source).
     let mut image: Option<RgbImage> = None;
     for (k, &segment) in segments.iter().enumerate() {
         if let Some(img) = image.as_mut() {
@@ -190,10 +194,7 @@ pub fn render_cpu(src: &LinearImage, p: &RenderParams, output_space: ColorSpace)
         }
         let input = |x: u32, y: u32| match &image {
             Some(img) => img.pixel(x, y),
-            None => {
-                let i = (y as usize * w as usize + x as usize) * 4;
-                [src.data[i] as f64, src.data[i + 1] as f64, src.data[i + 2] as f64]
-            }
+            None => resample(x, y),
         };
         if k + 1 < segments.len() {
             let data = par_map(w, h, |x, y| render_segment_pixel(input(x, y), segment, x, y, p, &planes));
