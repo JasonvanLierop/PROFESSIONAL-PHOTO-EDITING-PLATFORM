@@ -105,8 +105,9 @@ of RAW photos (`src/components/develop/nativePreview.ts`, below), and into `expo
   which can shift a strong Dehaze slightly between zoom levels; auto white balance and auto CA are
   measured on the whole preview.
 - **WebGL in WebKitGTK.** The Linux web view offers WebGL2 on canvas elements only, not on an
-  `OffscreenCanvas`, so `isWebGlSupported` tries both. Before, Develop in the Linux app silently
-  used the CPU renderer on a 1024 px copy.
+  `OffscreenCanvas`, so `createGpuCanvas` (glRenderer.ts) probes both, for the preview and for
+  browser exports. Before, Develop and those exports in the Linux app silently used the CPU
+  renderer (GitHub #25).
 - **Export in Rust** (`src/export.rs`): the photo is decoded at the size the export needs (the page
   chooses it as for its own export: full size, or twice the target when downsizing), developed
   with `pe_export::render` (GPU, CPU when the GPU is missing or too small; a size the GPU refused
@@ -283,7 +284,5 @@ workflow generates it and uploads it as the artefact `ios-xcode-project`.
   Rust core in `native/crates` step by step (docs/NATIVE_PLAN.md §10).
 - Faster frame transfer, needed before HiDPI screens and real GPUs (see Measured): send only the
   visible part when zoomed in, and a transport without WebKitGTK's 8 KiB chunks.
-- The browser export probes WebGL on an `OffscreenCanvas`, so in the Linux app it renders on the
-  CPU: slower for non-RAW photos and for RAW exports with a setting Rust cannot do yet.
 - Android, Windows, macOS and iOS builds exist only in CI (this build machine has no Android SDK,
   MSVC or Xcode) and are unproven until those workflows have passed; Linux is also tested locally.

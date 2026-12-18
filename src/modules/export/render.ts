@@ -2,7 +2,7 @@ import { aiMasks } from "@/modules/ai/aiMasks";
 import { segmentationInput } from "@/modules/ai/input";
 import { analyzeImage } from "@/modules/develop/auto";
 import { prepareFills } from "@/modules/develop/fillTask";
-import { GlRenderer } from "@/modules/develop/gl/glRenderer";
+import { createGpuCanvas, GlRenderer } from "@/modules/develop/gl/glRenderer";
 import { renderTiled } from "@/modules/develop/gl/windowRender";
 import { backgroundTarget, BACKGROUND_MODE_IDS } from "@/modules/develop/pipeline/background";
 import { renderCpu } from "@/modules/develop/pipeline/cpuRenderer";
@@ -65,8 +65,14 @@ export function gpuRenderPlan(outWidth: number, outHeight: number, srcWidth: num
   return fits && outWidth * outHeight <= ONE_PIECE_PIXELS ? "one piece" : "tiles";
 }
 
-async function renderOnGpu(source: FloatImage, proxy: FloatImage, params: ReturnType<typeof buildRenderParams>, signal?: AbortSignal): Promise<FloatImage> {
-  const renderer = new GlRenderer(new OffscreenCanvas(1, 1));
+async function renderOnGpu(
+  canvas: HTMLCanvasElement | OffscreenCanvas,
+  source: FloatImage,
+  proxy: FloatImage,
+  params: ReturnType<typeof buildRenderParams>,
+  signal?: AbortSignal,
+): Promise<FloatImage> {
+  const renderer = new GlRenderer(canvas);
   try {
     if (gpuRenderPlan(params.outWidth, params.outHeight, source.width, source.height, renderer.maxTextureSize) === "tiles") {
       return await renderTiled(renderer, source, proxy, params, Math.min(EXPORT_TILE, Math.floor(renderer.maxTextureSize / 2)), signal);
@@ -157,13 +163,15 @@ export async function renderForExport(
 
   let encoded: FloatImage | null = null;
   let renderer: RenderedForExport["renderer"] = "cpu";
-  if (options.allowGpu !== false && typeof OffscreenCanvas !== "undefined") {
+  // Null without WebGL2 float support; probed on the kind of canvas this browser offers it on.
+  const canvas = options.allowGpu === false ? null : createGpuCanvas();
+  if (canvas) {
     try {
-      encoded = await renderOnGpu(source, proxy, params, options.signal);
+      encoded = await renderOnGpu(canvas, source, proxy, params, options.signal);
       renderer = "webgl";
     } catch (error) {
       options.signal?.throwIfAborted(); // a cancelled export stays a cancellation
-      // No WebGL2/float support, or the GPU ran out of memory: the CPU path is exact too.
+      // The GPU ran out of memory or lost its context: the CPU path is exact too.
       console.warn("Export falls back to the CPU renderer:", error);
     }
   }

@@ -57,20 +57,42 @@ interface Target {
   height: number;
 }
 
-/**
- * Whether `canvas` (by default: this device) can run the renderer. Without a canvas an
- * OffscreenCanvas is tried first, then a canvas element: WebKitGTK (the Linux app) offers WebGL2
- * on canvas elements only.
- */
+/** Whether `canvas` (by default: this device) can run the renderer. */
 export function isWebGlSupported(canvas?: HTMLCanvasElement | OffscreenCanvas): boolean {
-  if (canvas) return rendersToFloat(canvas);
-  return (typeof OffscreenCanvas !== "undefined" && rendersToFloat(new OffscreenCanvas(1, 1))) || (typeof document !== "undefined" && rendersToFloat(document.createElement("canvas")));
+  return canvas ? rendersToFloat(canvas, false) : createGpuCanvas() !== null;
 }
 
-function rendersToFloat(canvas: HTMLCanvasElement | OffscreenCanvas): boolean {
+/** Which kind of canvas the renderer runs on here; probed once per page. */
+let gpuCanvasKind: "offscreen" | "element" | "none" | undefined;
+
+/**
+ * A new 1 × 1 canvas the renderer can run on, for renders off screen (exports), or null without
+ * WebGL2 float support. An OffscreenCanvas where it works, else a canvas element: WebKitGTK (the
+ * Linux app) offers WebGL2 on canvas elements only.
+ */
+export function createGpuCanvas(): HTMLCanvasElement | OffscreenCanvas | null {
+  gpuCanvasKind ??=
+    typeof OffscreenCanvas !== "undefined" && rendersToFloat(new OffscreenCanvas(1, 1), true)
+      ? "offscreen"
+      : typeof document !== "undefined" && rendersToFloat(document.createElement("canvas"), true)
+        ? "element"
+        : "none";
+  if (gpuCanvasKind === "offscreen") return new OffscreenCanvas(1, 1);
+  if (gpuCanvasKind === "element") return document.createElement("canvas");
+  return null;
+}
+
+/**
+ * Whether `canvas` offers WebGL2 with float render targets. `release` frees the context of a
+ * probe canvas at once: browsers drop the oldest context (possibly the Develop viewport's) once
+ * too many are alive, and garbage collection may come late.
+ */
+function rendersToFloat(canvas: HTMLCanvasElement | OffscreenCanvas, release: boolean): boolean {
   try {
     const gl = canvas.getContext("webgl2") as WebGL2RenderingContext | null;
-    return !!gl && !!gl.getExtension("EXT_color_buffer_float");
+    const ok = !!gl && !!gl.getExtension("EXT_color_buffer_float");
+    if (release) gl?.getExtension("WEBGL_lose_context")?.loseContext();
+    return ok;
   } catch {
     return false;
   }
