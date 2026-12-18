@@ -9,6 +9,7 @@ import {
   cloudAiReady,
   imageForCloud,
   readCloudAiSettings,
+  suggestMetadata,
   type CloudAiSettings,
   type MetadataSuggestion,
 } from "@/modules/ai";
@@ -62,9 +63,7 @@ export function CloudSuggestDialog({ photo, onClose }: { photo: Photo; onClose()
       const previews = await getPreviews(await getDb(), photo.id);
       if (!previews) throw new Error("This photo has no preview yet.");
       const image = await imageForCloud(previews.preview);
-      // The API client is loaded only now, when it is needed.
-      const { requestSuggestion } = await import("@/modules/ai/cloudRequest");
-      const result = await requestSuggestion(image, settings!, controller.signal);
+      const result = await suggestMetadata(image, settings!, controller.signal);
       setSuggestion(result);
       // A title or caption the photo already has is replaced only if the user ticks it.
       setKeep({

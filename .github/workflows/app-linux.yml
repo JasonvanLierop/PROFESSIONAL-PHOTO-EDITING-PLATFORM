@@ -75,6 +75,14 @@ jobs:
       - name: Build the app and the installers (npm run tauri:build)
         run: npm run tauri:build
 
+      # The app is local-only: the Supabase and Anthropic clients must not be in its bundle
+      # (src/lib/buildTarget.ts explains how the build leaves them out).
+      - name: No cloud libraries in the app's bundle
+        run: |
+          if grep -rlE 'GoTrueClient|anthropic-version' out/_next; then
+            echo "::error::The local build bundles a cloud library (files above)"; exit 1
+          fi
+
       - name: Smoke test of the built app (npm run test:tauri, under Xvfb)
         run: xvfb-run -a npm run test:tauri
 
