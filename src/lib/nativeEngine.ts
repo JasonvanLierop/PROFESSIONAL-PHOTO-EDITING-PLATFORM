@@ -1,5 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import type { PhotoMetadata } from "@/modules/catalog";
 import { linear16ToWorking, type DevelopSettings, type FloatImage } from "@/modules/develop";
+import type { ExportSettings } from "@/modules/export";
 
 /**
  * The Rust photo engine (native/crates, called through src-tauri/src/commands.rs) when the page
@@ -34,6 +36,14 @@ export interface RgbaFrame {
   data: Uint8ClampedArray;
 }
 
+/** What an export needs besides the photo: the page's own settings objects. */
+export interface NativeExportRequest {
+  develop: DevelopSettings;
+  export: ExportSettings;
+  /** The photo's catalogue metadata, for EXIF and XMP. */
+  metadata: PhotoMetadata;
+}
+
 export interface NativeEngineInfo {
   /** GPU name and backend, or "CPU". */
   renderer: string;
@@ -48,6 +58,13 @@ export interface NativeEngine {
   open(bytes: Uint8Array, options: NativeOpenOptions): Promise<NativePhoto>;
   /** Develops the open photo's preview. Settings the engine does not render yet are ignored. */
   render(settings: DevelopSettings): Promise<RgbaFrame>;
+  /**
+   * Exports a photo in Rust: decoded at `options.maxSize`, developed and encoded there, so only
+   * the finished file crosses the IPC. Resolves to null when the engine cannot do every setting
+   * yet (watermark, AI masks, retouch, …): the caller then exports in the browser, so no setting
+   * is dropped. Leaves the open photo as it is.
+   */
+  exportPhoto(bytes: Uint8Array, options: NativeOpenOptions, request: NativeExportRequest): Promise<Uint8Array<ArrayBuffer> | null>;
   info(): Promise<NativeEngineInfo>;
 }
 
@@ -69,12 +86,17 @@ async function measured<T>(name: string, task: () => Promise<T>): Promise<T> {
   return result;
 }
 
-async function openNow(bytes: Uint8Array, { raw, maxSize }: NativeOpenOptions): Promise<NativePhoto> {
+/** How a photo travels: its kind and decode size as headers, its bytes as the raw body. */
+function photoHeaders({ raw, maxSize }: NativeOpenOptions): Record<string, string> {
   const headers: Record<string, string> = { "x-photo-kind": raw ? "raw" : "image" };
   if (maxSize !== undefined && Number.isFinite(maxSize)) headers["x-max-size"] = String(Math.max(1, Math.round(maxSize)));
+  return headers;
+}
+
+async function openNow(bytes: Uint8Array, options: NativeOpenOptions): Promise<NativePhoto> {
   // A Uint8Array argument travels as the raw request body (no JSON, no copy into an array).
   openPhoto = null;
-  openPhoto = await invoke<NativePhoto>("open_photo", bytes, { headers });
+  openPhoto = await invoke<NativePhoto>("open_photo", bytes, { headers: photoHeaders(options) });
   return openPhoto;
 }
 
@@ -104,6 +126,16 @@ const engine: NativeEngine = {
         return { width, height, data };
       }),
     ),
+  exportPhoto: (bytes, options, request) =>
+    exclusive(async () => {
+      // The engine checks the settings first, before the photo is sent and decoded.
+      const unsupported = await invoke<string[]>("prepare_export", { ...request });
+      if (unsupported.length > 0) {
+        console.info(`Exporting in the browser: the native engine cannot do ${unsupported.join(", ")} yet.`);
+        return null;
+      }
+      return measured("export", async () => new Uint8Array(await invoke<ArrayBuffer>("export_photo", bytes, { headers: photoHeaders(options) })));
+    }),
   info: () => exclusive(() => invoke<NativeEngineInfo>("engine_info")),
 };
 

@@ -42,6 +42,18 @@ export function sourceSizeForScale(fullLongSide: number, scale: number): number 
   return renderScale >= 1 ? Infinity : Math.ceil(fullLongSide * renderScale);
 }
 
+/**
+ * Long side to decode a photo at for an export (Infinity: full size). Downsizing exports need the
+ * final size, after the crop, before decoding; without a known photo size they decode full size.
+ */
+export function exportSourceSize(photo: Photo, settings: DevelopSettings, resize: ResizeOptions): number {
+  if (!(photo.width > 0 && photo.height > 0)) return Infinity;
+  const { width, height } = photo;
+  const full = buildRenderParams(settings, { isRaw: developsAsRaw(photo), srcWidth: width, srcHeight: height, fullWidth: width, fullHeight: height });
+  const scale = targetSize(full.outWidth, full.outHeight, resize)[0] / full.outWidth;
+  return sourceSizeForScale(Math.max(width, height), scale);
+}
+
 /** Above this many output pixels, or when the source or output exceeds the texture limit, the GPU renders in tiles. */
 export const ONE_PIECE_PIXELS = 16_000_000;
 /** Edge of the tiles (before their margins). */
@@ -84,14 +96,7 @@ export async function renderForExport(
 ): Promise<RenderedForExport> {
   const isRaw = developsAsRaw(photo);
   const sizeKnown = photo.width > 0 && photo.height > 0;
-
-  // Downsizing exports decode a smaller source; that needs the final size before decoding.
-  let scale = 1;
-  if (sizeKnown) {
-    const full = buildRenderParams(settings, { isRaw, srcWidth: photo.width, srcHeight: photo.height, fullWidth: photo.width, fullHeight: photo.height });
-    scale = targetSize(full.outWidth, full.outHeight, resize)[0] / full.outWidth;
-  }
-  const decoded = await decodeForDevelop(original, photo.kind, sourceSizeForScale(Math.max(photo.width, photo.height), scale));
+  const decoded = await decodeForDevelop(original, photo.kind, exportSourceSize(photo, settings, resize));
   options.signal?.throwIfAborted();
   const source = decoded.image;
   const fullWidth = sizeKnown ? photo.width : decoded.fullWidth;
