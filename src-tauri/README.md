@@ -120,7 +120,7 @@ while other builds kept the load at 8–11: full size 22 s in Rust (decode 3.8 s
 encode 2.0 s) vs 35 s through the browser; Web 2048 px 7.4 s (decode 4.2 s, render 2.0 s on the GPU,
 encode 0.5 s) vs 9.8 s. At full size llvmpipe refuses the 21 MP source (its 128 MiB storage-buffer
 limit holds 8.4 MP), so that render runs on the CPU, mostly for the colour noise reduction; a tiled
-GPU render would remove that. The files match (mean difference 0.6–0.8 of 255 at quarter size);
+GPU render would remove that. The files match (mean difference 0.6–1.1 of 255 at quarter size);
 the Rust JPEG is larger at quality ≥ 90 because `jpeg-encoder` keeps full-resolution colour (4:4:4).
 
 ## Every platform: what you need
