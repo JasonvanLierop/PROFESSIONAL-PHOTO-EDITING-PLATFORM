@@ -5,7 +5,7 @@
  * one JPEG of the photo as edited, at most CLOUD_IMAGE_SIZE px on its long side, and the
  * instruction below; no file name, metadata or location. The key and the agreement stay on
  * this device (they are never synced). The request itself is in cloudRequest.ts, which loads the
- * API client; it is imported only when suggestions are asked for.
+ * API client; suggestMetadata imports it only when suggestions are asked for.
  */
 
 /** Key of the device-only settings in the catalog's key/value store (not in SYNCED_SETTING_KEYS). */
@@ -104,4 +104,17 @@ export async function imageForCloud(preview: Blob): Promise<string> {
   let binary = "";
   for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(binary);
+}
+
+/**
+ * Asks Claude for suggestions for one photo (`jpeg`: base64 JPEG data, at most CLOUD_IMAGE_SIZE
+ * px). The API client (cloudRequest.ts) is loaded on the first request. The installable app has
+ * no cloud AI, and its bundle leaves the client out (see isLocalBuild).
+ */
+export async function suggestMetadata(jpeg: string, settings: CloudAiSettings, signal?: AbortSignal): Promise<MetadataSuggestion> {
+  if (process.env.NEXT_PUBLIC_BUILD_TARGET !== "local") {
+    const { requestSuggestion } = await import("./cloudRequest");
+    return requestSuggestion(jpeg, settings, signal);
+  }
+  throw new CloudAiError("This app works on this device only: cloud AI is not available.");
 }

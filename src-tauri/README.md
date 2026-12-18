@@ -24,7 +24,10 @@ device, there is no server and nothing in it costs money.
 - the server-only routes are left out: files named `*.web.ts` in `src/app` (the Stripe billing
   routes) are only pages in the web build (`pageExtensions`);
 - `NEXT_PUBLIC_BUILD_TARGET=local` reaches the browser code (`src/lib/buildTarget.ts`): cloud sync,
-  account, plans and the cloud AI button are off, whatever `.env.local` says.
+  account, plans and the cloud AI button are off, whatever `.env.local` says;
+- the Supabase and Anthropic client libraries are not in the bundle: the code that loads them sits
+  behind a condition the bundler decides at build time (`src/lib/buildTarget.ts`). CI
+  (`app-linux`) fails if they come back.
 
 **Content Security Policy.** A static export cannot send headers, so the policy is in
 `tauri.conf.json` (`app.security.csp`). It matches the web app's policy in `next.config.ts`, but
@@ -222,7 +225,5 @@ workflow generates it and uploads it as the artefact `ios-xcode-project`.
 - RAW decoding for Develop runs in Rust; import previews (embedded JPEGs via LibRaw WebAssembly)
   and the develop rendering still run in the web view (WebGL2 + WebAssembly). They move to the
   Rust core in `native/crates` step by step (docs/NATIVE_PLAN.md §10).
-- The cloud libraries (Supabase, Anthropic SDK) are still in the local bundle as unreachable code;
-  the policy blocks every other host regardless.
 - Android, Windows, macOS and iOS builds exist only in CI (this build machine has no Android SDK,
   MSVC or Xcode) and are unproven until those workflows have passed; Linux is also tested locally.
