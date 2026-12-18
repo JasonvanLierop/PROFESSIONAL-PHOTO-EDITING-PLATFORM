@@ -19,6 +19,9 @@ const RAW_BYTES_PER_PIXEL: u64 = 8;
 /// claim (and cost) hundreds of megapixels. Camera codecs spend bits on sensor noise in every
 /// pixel: lossless JPEG at least 1 bit per sample, Nikon HE about 3 and Canon C-RAW about 4.7
 /// (our 24 MP fixture: 14 MB). 64 pixels per byte (1/8 bit per pixel) is far below any real file.
+/// The one known edge case: an almost uniformly black lossy DNG (baseline JPEG of demosaiced
+/// data) can come near this bound. That is rarer than cut-off files from interrupted copies,
+/// which this check reports as damaged instead of showing a mostly black image.
 const MAX_RAW_PIXELS_PER_BYTE: u64 = 64;
 /// Bytes per pixel of the largest layout the `image` crate decodes to (RGBA, 16 bits) that
 /// [`Limits::max_pixels`] must allow.
