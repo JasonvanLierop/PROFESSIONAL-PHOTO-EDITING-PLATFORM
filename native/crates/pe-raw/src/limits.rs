@@ -56,7 +56,7 @@ impl Limits {
     /// ones; `what` names the image in the error.
     pub(crate) fn check_size(&self, what: &str, width: u32, height: u32) -> Result<(), OpenError> {
         if width == 0 || height == 0 {
-            return Err(OpenError::TooLarge(format!("{what} is empty ({width} × {height})")));
+            return Err(OpenError::Damaged(format!("{what} is empty ({width} × {height})")));
         }
         let pixels = u64::from(width) * u64::from(height);
         if width > MAX_SIDE || height > MAX_SIDE || pixels > self.max_pixels {
@@ -71,7 +71,7 @@ impl Limits {
         self.check_size("the sensor data", width, height)?;
         let pixels = u64::from(width) * u64::from(height);
         if pixels > (file_bytes as u64).saturating_mul(MAX_RAW_PIXELS_PER_BYTE) {
-            return Err(OpenError::TooLarge(format!("the header claims {width} × {height} pixels, far more than {file_bytes} bytes can hold")));
+            return Err(OpenError::Damaged(format!("the header claims {width} × {height} pixels, far more than {file_bytes} bytes can hold")));
         }
         Ok(())
     }
@@ -137,13 +137,14 @@ mod tests {
         for (width, height) in [(14204, 10652), (16736, 11168), (19008, 12672), (65535, 4000)] {
             assert!(limits.check_size("image", width, height).is_ok(), "{width} × {height}");
         }
-        for (width, height) in [(65535, 65535), (20000, 20000), (65536, 1), (0, 100), (100, 0)] {
+        for (width, height) in [(65535, 65535), (20000, 20000), (65536, 1)] {
             assert!(matches!(limits.check_size("image", width, height), Err(OpenError::TooLarge(_))), "{width} × {height}");
         }
+        assert!(matches!(limits.check_size("image", 0, 100), Err(OpenError::Damaged(_))));
         assert_eq!(limits.raw_memory_mb(), 2048, "LibRaw's own default");
-        // A 24 MP sensor needs more than 375 KB: a real file of that camera is ten times larger.
+        // A 24 MP sensor needs more than 375 KB; real files of such cameras have 14 MB or more.
         assert!(limits.check_sensor(6000, 4000, 400_000).is_ok());
-        assert!(matches!(limits.check_sensor(6000, 4000, 300_000), Err(OpenError::TooLarge(_))));
+        assert!(matches!(limits.check_sensor(6000, 4000, 300_000), Err(OpenError::Damaged(_))));
         assert!(limits.check_file_size(1_200_000_000).is_ok());
         assert!(limits.check_file_size(1 << 31).is_err());
     }

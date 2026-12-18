@@ -33,6 +33,8 @@ pub enum OpenError {
     Io(std::io::Error),
     /// The file, or the image its header describes, exceeds the [`Limits`].
     TooLarge(String),
+    /// The header claims far more image than the file holds: cut off or crafted.
+    Damaged(String),
     LibRaw { step: &'static str, code: i32, message: String },
     Image(String),
     /// A decoder panicked on this input (a bug in the decoder, caught).
@@ -44,6 +46,7 @@ impl std::fmt::Display for OpenError {
         match self {
             OpenError::Io(e) => write!(f, "cannot read the file: {e}"),
             OpenError::TooLarge(e) => write!(f, "the photo is too large: {e}"),
+            OpenError::Damaged(e) => write!(f, "the file is damaged or incomplete: {e}"),
             OpenError::LibRaw { step, code, message } => write!(f, "LibRaw {step} failed ({code}): {message}"),
             OpenError::Image(e) => write!(f, "cannot decode the image: {e}"),
             OpenError::Panic(e) => write!(f, "the decoder failed unexpectedly: {e}"),

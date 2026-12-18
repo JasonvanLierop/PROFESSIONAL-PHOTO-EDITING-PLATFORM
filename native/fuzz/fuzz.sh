@@ -37,10 +37,13 @@ seed() {
 run() {
   local target="${1:?target: decode_raw, decode_raw_large or decode_image}" seconds="${2:-1800}"
   mkdir -p "artifacts/$target"
+  # libFuzzer cuts inputs to 1 MiB unless told otherwise; decode_raw_large's seeds are 4 MiB.
+  local max_len=1048576
+  [[ "$target" == decode_raw_large ]] && max_len=4194304
   # -malloc_limit_mb: the targets' limits allow at most 32 MP (decode_raw_large), so any single
   # allocation of 1 GB is one the limits did not bound. -fork keeps going after a finding.
   cargo +nightly fuzz run --sanitizer address "$target" "corpus/$target" -- \
-    -fork="${FORKS:-2}" -ignore_crashes=1 -ignore_ooms=1 -ignore_timeouts=1 \
+    -fork="${FORKS:-2}" -ignore_crashes=1 -ignore_ooms=1 -ignore_timeouts=1 -max_len="$max_len" \
     -max_total_time="$seconds" -timeout=30 -rss_limit_mb=3072 -malloc_limit_mb=1024 \
     -artifact_prefix="artifacts/$target/"
 }

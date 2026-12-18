@@ -89,7 +89,8 @@ fn a_header_claiming_a_huge_sensor_is_refused_before_unpacking() {
 #[test]
 fn a_tiny_file_claiming_a_large_sensor_is_refused() {
     // 12 MP in 8 KB: LibRaw would fill the missing data with zeros and develop all of it.
-    assert_too_large(decode_raw(&dng(4000, 3000, &[0; 4096]), half_size(Limits::DEFAULT)), "far more than");
+    let result = decode_raw(&dng(4000, 3000, &[0; 4096]), half_size(Limits::DEFAULT));
+    assert!(matches!(&result, Err(OpenError::Damaged(m)) if m.contains("4000 × 3000")), "{result:?}");
 }
 
 #[test]

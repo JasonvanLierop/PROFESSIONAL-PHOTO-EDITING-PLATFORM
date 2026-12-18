@@ -6,7 +6,7 @@
 //!
 //! Panics never cross the FFI boundary: UniFFI's scaffolding catches them and reports an
 //! internal error, and pe-raw already turns decoder panics into [`EditorError::Open`]. The
-//! editor's lock tolerates a panic too (see [`Editor::renderer`]), so one bad call cannot make
+//! editor's lock tolerates a panic too (`Editor::renderer`), so one bad call cannot make
 //! every later call fail, which a Swift caller of a non-throwing method would not survive.
 
 use std::path::Path;
