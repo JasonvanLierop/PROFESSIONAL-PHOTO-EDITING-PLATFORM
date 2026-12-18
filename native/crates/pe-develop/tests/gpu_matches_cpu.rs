@@ -7,6 +7,7 @@ mod common;
 
 use pe_develop::color::ColorSpace;
 use pe_develop::cpu::render_cpu;
+use pe_develop::geometry::GeometryParams;
 use pe_develop::gpu::GpuRenderer;
 use pe_develop::params::{build_render_params, RenderContext};
 use pe_develop::settings::DevelopSettings;
@@ -20,6 +21,18 @@ const FLOAT_TOLERANCE: f32 = 1e-5;
 /// pass on its own stays within 1.5e-6; dehaze 50 + clarity 60 reached 3.2e-5 on a few dozen of
 /// 2.9 M values, far below one 8-bit step (asserted too).
 const AMPLIFIED_TOLERANCE: f32 = 5e-5;
+/// Crop, perspective and lens corrections resample the source at positions the GPU computes in
+/// f32, a few 1e-6 px off on the 32 × 24 golden photo. Neighbouring pixels there differ by up to
+/// ~1 (greys next to saturated colours) and dark values sit on the linear segment of the sRGB
+/// curve (slope 12.92), so a value moves by up to ~2.5e-5 (optics_pincushion: 2.3e-5), far below
+/// one 8-bit step (asserted too). Without those settings the GPU reads the source pixels as they
+/// are and FLOAT_TOLERANCE applies.
+const RESAMPLED_TOLERANCE: f32 = AMPLIFIED_TOLERANCE;
+/// The same on a 1200 × 800 image: f32 positions are off by up to ~1e-4 px (the rounding of
+/// values near the half-diagonal, 720 px), the test image has hard edges (steps of 0.45) and the
+/// blur passes amplify further. Measured: at most 6.7e-4 (sRGB; encoded 1.4e-4 without and
+/// 3.8e-4 with every blur pass), a sixth of an 8-bit step (asserted too).
+const LARGE_RESAMPLED_TOLERANCE: f32 = 1e-3;
 
 fn renderer() -> Option<GpuRenderer> {
     match GpuRenderer::new() {
@@ -43,11 +56,13 @@ fn gpu_matches_cpu_on_every_golden_case() {
         let params = build_render_params(&case.settings(), &case.context(&golden));
         let cpu = render_cpu(&image, &params, ColorSpace::Srgb);
         let out = gpu.render(&params, ColorSpace::Srgb, true).unwrap();
+        assert_eq!((out.width, out.height), (cpu.width, cpu.height), "{}: output size", case.name);
+        let tolerance = if params.geometry.is_identity() { FLOAT_TOLERANCE } else { RESAMPLED_TOLERANCE };
         let (de, ie) = common::max_diff(&out.encoded, &cpu.encoded);
         let (ds, _) = common::max_diff(&out.output, &cpu.output);
         println!("{:<28} encoded max diff {de:.2e}  sRGB max diff {ds:.2e}", case.name);
-        assert!(de <= FLOAT_TOLERANCE, "{}: encoded value {ie} differs by {de} (gpu {} vs cpu {})", case.name, out.encoded[ie], cpu.encoded[ie]);
-        assert!(ds <= FLOAT_TOLERANCE, "{}: sRGB differs by {ds}", case.name);
+        assert!(de <= tolerance, "{}: encoded value {ie} differs by {de} (gpu {} vs cpu {})", case.name, out.encoded[ie], cpu.encoded[ie]);
+        assert!(ds <= tolerance, "{}: sRGB differs by {ds}", case.name);
         assert_bytes_match(&case.name, &out.rgba8, &cpu.output);
     }
 }
@@ -108,6 +123,52 @@ fn gpu_matches_cpu_with_downsampled_planes() {
         println!("{name}: encoded max diff {de:.2e}  sRGB max diff {ds:.2e}");
         assert!(de <= AMPLIFIED_TOLERANCE, "{name}: encoded value {ie} differs by {de} (gpu {} vs cpu {})", out.encoded[ie], cpu.encoded[ie]);
         assert!(ds <= AMPLIFIED_TOLERANCE, "{name}: sRGB differs by {ds}");
+        assert_bytes_match(name, &out.rgba8, &cpu.output);
+    }
+}
+
+/// Asserts that no output pixel lies on the black border a rotation can leave: there, f32
+/// rounding could decide differently whether a pixel shows the photo.
+fn assert_inside_the_photo(geometry: &GeometryParams) {
+    let (w, h) = (geometry.out_width, geometry.out_height);
+    let border = (0..w).flat_map(|x| [(x, 0), (x, h - 1)]).chain((0..h).flat_map(|y| [(0, y), (w - 1, y)]));
+    for (x, y) in border {
+        let [gx, gy] = geometry.map_output_to_source(x as f64, y as f64).green;
+        assert!(gx > 0.5 && gy > 0.5 && gx < geometry.src_width as f64 - 0.5 && gy < geometry.src_height as f64 - 0.5, "pixel {x}, {y} is near the border");
+    }
+}
+
+#[test]
+fn gpu_matches_cpu_with_geometry_on_a_larger_image() {
+    let Some(mut gpu) = renderer() else { return };
+    let (w, h) = (1200, 800);
+    let image = detailed_image(w, h);
+    gpu.set_source(&image).unwrap();
+    let mut s = DevelopSettings::default();
+    s.crop.left = 0.103;
+    s.crop.top = 0.051;
+    s.crop.right = 0.912;
+    s.crop.bottom = 0.887;
+    s.crop.angle = 3.7;
+    s.geometry.vertical = -25.0;
+    s.optics.distortion = 30.0;
+    s.optics.vignetting = 40.0;
+    s.optics.ca_red_cyan = 60.0;
+    let mut with_blur = blur_settings();
+    with_blur.crop = s.crop.clone();
+    with_blur.geometry = s.geometry.clone();
+    with_blur.optics = s.optics.clone();
+    for (name, settings) in [("geometry", s), ("geometry + every blur pass", with_blur)] {
+        let params = build_render_params(&settings, &RenderContext::new(true, w, h));
+        assert_inside_the_photo(&params.geometry);
+        let cpu = render_cpu(&image, &params, ColorSpace::Srgb);
+        let out = gpu.render(&params, ColorSpace::Srgb, true).unwrap();
+        assert_eq!((out.width, out.height), (cpu.width, cpu.height), "{name}: output size");
+        let (de, ie) = common::max_diff(&out.encoded, &cpu.encoded);
+        let (ds, _) = common::max_diff(&out.output, &cpu.output);
+        println!("{name} ({} × {}): encoded max diff {de:.2e}  sRGB max diff {ds:.2e}", out.width, out.height);
+        assert!(de <= LARGE_RESAMPLED_TOLERANCE, "{name}: encoded value {ie} differs by {de} (gpu {} vs cpu {})", out.encoded[ie], cpu.encoded[ie]);
+        assert!(ds <= LARGE_RESAMPLED_TOLERANCE, "{name}: sRGB differs by {ds}");
         assert_bytes_match(name, &out.rgba8, &cpu.output);
     }
 }

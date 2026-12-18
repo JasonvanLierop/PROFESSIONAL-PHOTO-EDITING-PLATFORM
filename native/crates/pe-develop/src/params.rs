@@ -3,6 +3,7 @@
 //! [`RenderParams`], so every slider-to-maths decision lives here.
 
 use crate::color::{hsv_to_rgb, luma, mul_mat3, white_balance_gains, Mat3, Vec3};
+use crate::geometry::GeometryParams;
 use crate::profiles::resolve_effective_settings;
 use crate::settings::{Calibration, DevelopSettings, GradeWheel, PointColor};
 use crate::tone_lut::build_tone_lut;
@@ -46,9 +47,8 @@ pub struct GradeParams {
 
 #[derive(Clone, Debug)]
 pub struct RenderParams {
-    /// Output size. Crop is not ported yet, so this is the source size.
-    pub out_width: u32,
-    pub out_height: u32,
+    /// Crop, perspective and lens corrections; also the source and output size.
+    pub geometry: GeometryParams,
 
     /// White balance, exposure and calibration in one matrix.
     pub linear_matrix: Mat3,
@@ -113,6 +113,20 @@ pub struct RenderParams {
     pub grain_roughness: f64,
 }
 
+impl RenderParams {
+    /// Width and height of the rendered image (the crop).
+    pub fn output_size(&self) -> (u32, u32) {
+        (self.geometry.out_width, self.geometry.out_height)
+    }
+
+    /// Panics unless the parameters were built for a non-empty image of this size.
+    pub(crate) fn assert_source_size(&self, width: u32, height: u32) {
+        assert!(width > 0 && height > 0, "empty source image");
+        let g = &self.geometry;
+        assert_eq!((g.src_width, g.src_height), (width, height), "render params were built for another image size");
+    }
+}
+
 /// Rotates a colour's chroma around the grey axis and scales it, preserving its luma.
 fn shift_primary(column: Vec3, hue_degrees: f64, sat_factor: f64) -> Vec3 {
     let y = luma(column[0], column[1], column[2]);
@@ -173,8 +187,7 @@ pub fn build_render_params(settings: &DevelopSettings, ctx: &RenderContext) -> R
     let sharpening = &s.detail.sharpening;
 
     RenderParams {
-        out_width: ctx.src_width.max(1),
-        out_height: ctx.src_height.max(1),
+        geometry: GeometryParams::new(&s, ctx.src_width, ctx.src_height),
         linear_matrix,
 
         nr_luma: nr.luminance / 100.0,

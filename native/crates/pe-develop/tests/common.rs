@@ -18,6 +18,9 @@ pub struct GoldenCase {
     #[serde(rename = "fullHeight")]
     pub full_height: u32,
     pub settings: serde_json::Value,
+    /// Output size (the crop).
+    pub width: u32,
+    pub height: u32,
     pub encoded: Vec<f32>,
     pub srgb: Vec<f32>,
 }

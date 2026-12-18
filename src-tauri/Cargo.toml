@@ -17,9 +17,22 @@ tauri-build = { version = "=2.8.1", features = [] }
 
 [dependencies]
 tauri = { version = "=2.13.1", features = [] }
+# The Rust core (native/). Path dependencies, not workspace members: see README.md.
+pe-develop = { path = "../native/crates/pe-develop" }
+pe-raw = { path = "../native/crates/pe-raw" }
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# The engine's float code is too slow unoptimised, also in debug builds and tests.
+[profile.dev.package.pe-develop]
+opt-level = 2
+[profile.dev.package.pe-raw]
+opt-level = 2
+[profile.dev.package.libraw-sys]
+opt-level = 2
 
 [profile.release]
 lto = "thin"

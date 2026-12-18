@@ -1,0 +1,135 @@
+//! The commands the page may call (granted to the main window in `capabilities/main.json`).
+//!
+//! The page sends the photo's bytes, never a path: it already holds the file the user picked or
+//! dropped, so the app needs no file-system access at all and the page cannot make it read
+//! anything else. Every window has its own [`Session`]. Decoding and rendering run on Tauri's
+//! blocking thread pool, not on the main thread. Pixels go back as raw bytes
+//! (`tauri::ipc::Response`), not as JSON arrays.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use pe_develop::settings::DevelopSettings;
+use serde::Serialize;
+use tauri::http::HeaderMap;
+use tauri::ipc::{InvokeBody, Request, Response};
+use tauri::{State, Webview};
+
+use crate::engine::{OpenedPhoto, PhotoKind, Session};
+
+/// Header of `open_photo`: "raw" or "image".
+const KIND_HEADER: &str = "x-photo-kind";
+/// Optional header of `open_photo`: long-side limit of the preview; absent for full resolution.
+const MAX_SIZE_HEADER: &str = "x-max-size";
+
+/// One engine session per window, by window label.
+#[derive(Default)]
+pub struct Engines(Mutex<HashMap<String, Arc<Mutex<Session>>>>);
+
+impl Engines {
+    fn session(&self, label: &str) -> Arc<Mutex<Session>> {
+        lock(&self.0).entry(label.to_string()).or_default().clone()
+    }
+
+    /// Frees a closed window's photo.
+    pub fn remove(&self, label: &str) {
+        lock(&self.0).remove(label);
+    }
+}
+
+/// A panic while decoding must not disable the engine for good: the next photo replaces the
+/// session's state anyway.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `work` on the session of the calling window, off the main thread.
+async fn with_session<T: Send + 'static>(engines: &Engines, webview: &Webview, work: impl FnOnce(&mut Session) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    let session = engines.session(webview.label());
+    tauri::async_runtime::spawn_blocking(move || work(&mut lock(&session))).await.map_err(|e| e.to_string())?
+}
+
+/// The photo kind and preview size from `open_photo`'s headers.
+fn parse_open_headers(headers: &HeaderMap) -> Result<(PhotoKind, Option<u32>), String> {
+    let header = |name| headers.get(name).map(|v| v.to_str().map_err(|_| format!("invalid {name} header")));
+    let kind = match header(KIND_HEADER).transpose()? {
+        Some("raw") => PhotoKind::Raw,
+        Some("image") => PhotoKind::Image,
+        _ => return Err(format!("{KIND_HEADER} must be \"raw\" or \"image\"")),
+    };
+    let max_size = header(MAX_SIZE_HEADER).transpose()?.map(|v| v.parse::<u32>().map_err(|_| format!("invalid {MAX_SIZE_HEADER} header"))).transpose()?;
+    Ok((kind, max_size))
+}
+
+/// Opens a photo from its bytes (the request body) and keeps its preview for this window.
+#[tauri::command]
+pub async fn open_photo(request: Request<'_>, webview: Webview, engines: State<'_, Engines>) -> Result<OpenedPhoto, String> {
+    let InvokeBody::Raw(bytes) = request.body() else { return Err("open_photo expects the photo's bytes as the request body".into()) };
+    let (kind, max_size) = parse_open_headers(request.headers())?;
+    // The body is borrowed from the request; the blocking task needs its own copy.
+    let bytes = bytes.clone();
+    with_session(&engines, &webview, move |session| session.open(&bytes, kind, max_size)).await
+}
+
+/// The open preview as linear Rec.2020 RGB u16 (see `Session::preview_pixels`).
+#[tauri::command]
+pub async fn preview_pixels(webview: Webview, engines: State<'_, Engines>) -> Result<Response, String> {
+    with_session(&engines, &webview, |session| session.preview_pixels().map(Response::new)).await
+}
+
+/// Develops the open preview with `settings` (the page's `DevelopSettings` JSON); returns RGBA8
+/// sRGB pixels at the preview size. Settings this engine does not render yet are ignored.
+#[tauri::command]
+pub async fn render_preview(settings: DevelopSettings, webview: Webview, engines: State<'_, Engines>) -> Result<Response, String> {
+    with_session(&engines, &webview, move |session| session.render(&settings).map(|frame| Response::new(frame.rgba))).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineInfo {
+    renderer: String,
+    gpu_problem: Option<String>,
+    libraw_version: String,
+}
+
+/// Which renderer develops this window's photo (after `open_photo`), for diagnostics.
+#[tauri::command]
+pub async fn engine_info(webview: Webview, engines: State<'_, Engines>) -> Result<EngineInfo, String> {
+    with_session(&engines, &webview, |session| {
+        let (renderer, gpu_problem) = session.renderer();
+        Ok(EngineInfo { renderer, gpu_problem, libraw_version: pe_raw::libraw_version() })
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        pairs.iter().map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap())).collect()
+    }
+
+    #[test]
+    fn reads_the_kind_and_size_headers() {
+        assert_eq!(parse_open_headers(&headers(&[(KIND_HEADER, "raw"), (MAX_SIZE_HEADER, "2560")])), Ok((PhotoKind::Raw, Some(2560))));
+        assert_eq!(parse_open_headers(&headers(&[(KIND_HEADER, "image")])), Ok((PhotoKind::Image, None)));
+    }
+
+    #[test]
+    fn rejects_missing_or_malformed_headers() {
+        for bad in [vec![], vec![(KIND_HEADER, "pdf")], vec![(KIND_HEADER, "raw"), (MAX_SIZE_HEADER, "-1")], vec![(KIND_HEADER, "raw"), (MAX_SIZE_HEADER, "1e9")]] {
+            assert!(parse_open_headers(&headers(&bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn sessions_are_per_window() {
+        let engines = Engines::default();
+        assert!(Arc::ptr_eq(&engines.session("main"), &engines.session("main")));
+        assert!(!Arc::ptr_eq(&engines.session("main"), &engines.session("other")));
+        let before = engines.session("main");
+        engines.remove("main");
+        assert!(!Arc::ptr_eq(&before, &engines.session("main")));
+    }
+}

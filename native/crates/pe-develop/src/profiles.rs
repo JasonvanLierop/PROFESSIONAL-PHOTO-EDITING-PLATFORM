@@ -6,7 +6,7 @@
 //!   (JPEG/PNG/TIFF) do not get it.
 //! - The look is a set of setting offsets that define the profile's character.
 
-use crate::settings::{DevelopSettings, GradeWheel};
+use crate::settings::{clamp_or_zero, DevelopSettings, GradeWheel};
 
 pub struct Profile {
     pub id: &'static str,
@@ -114,11 +114,11 @@ pub fn find_profile(id: &str) -> &'static Profile {
 /// clamped. Also returns the base contrast that is folded into the tone LUT.
 pub fn resolve_effective_settings(settings: &DevelopSettings, is_raw: bool) -> (DevelopSettings, f64) {
     let profile = find_profile(&settings.profile);
-    // As in profiles.ts the amount is taken before clamping (only non-finite values are caught).
-    let amount = if settings.profile_amount.is_finite() { settings.profile_amount / 100.0 } else { 0.0 };
+    // Clamped like the Amount slider, so an out-of-range amount cannot overdrive the look.
+    let amount = clamp_or_zero(settings.profile_amount, 0.0, 200.0) / 100.0;
     let mut effective = settings.clone();
     (profile.look)(&mut effective, settings, amount);
-    let base_contrast = if is_raw { profile.raw_contrast * amount.min(2.0) } else { 0.0 };
+    let base_contrast = if is_raw { profile.raw_contrast * amount } else { 0.0 };
     (effective.clamped(), base_contrast)
 }
 
@@ -133,6 +133,14 @@ mod tests {
         let (s, _) = resolve_effective_settings(&user, false);
         assert_eq!((s.color_grading.shadows.hue, s.color_grading.shadows.saturation), (300.0, 35.0));
         assert_eq!((s.color_grading.highlights.hue, s.color_grading.highlights.saturation), (38.0, 22.0));
+    }
+
+    #[test]
+    fn the_amount_is_clamped_to_its_slider_range() {
+        let vintage = |profile_amount| DevelopSettings { profile: "vintage".into(), profile_amount, ..Default::default() };
+        assert_eq!(resolve_effective_settings(&vintage(260.0), true), resolve_effective_settings(&vintage(200.0), true));
+        assert_eq!(resolve_effective_settings(&vintage(-50.0), true), resolve_effective_settings(&vintage(0.0), true));
+        assert_eq!(resolve_effective_settings(&vintage(f64::NAN), true), resolve_effective_settings(&vintage(0.0), true));
     }
 
     #[test]

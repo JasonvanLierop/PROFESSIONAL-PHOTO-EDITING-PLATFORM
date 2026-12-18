@@ -208,12 +208,14 @@ fn run(mut a: Args) -> Result<(), String> {
         return Err(format!("{} exists; add --overwrite to replace it", path.display()));
     }
 
-    // Export size first: a downsized export renders at twice the target (as the web app does).
+    // Export size first, from the full-size output (after the crop): a downsized export
+    // renders at twice the target (as the web app does).
     let mut source_side = a.max_size;
     let mut size = None;
     if a.command == "export" {
-        let target = export_size(full_w, full_h, &a.export).map_err(|e| e.to_string())?;
-        let render_scale = (target.0 as f64 / full_w as f64 * 2.0).min(1.0);
+        let (out_w, out_h) = build_render_params(&a.settings, &RenderContext::new(is_raw, full_w, full_h)).output_size();
+        let target = export_size(out_w, out_h, &a.export).map_err(|e| e.to_string())?;
+        let render_scale = (target.0 as f64 / out_w as f64 * 2.0).min(1.0);
         if render_scale < 1.0 {
             source_side = (full_w.max(full_h) as f64 * render_scale).ceil() as u32;
         }
@@ -264,7 +266,8 @@ fn render(image: &LinearImage, a: &Args, ctx: &RenderContext) -> Result<RgbF32, 
     let t = Instant::now();
     let params = build_render_params(&a.settings, ctx);
     let params_ms = ms(t);
-    let (width, height) = (image.width, image.height);
+    // The output has the crop's size, not the source's.
+    let (width, height) = params.output_size();
     if !a.cpu {
         // The GPU path is preferred; a GPU that is missing or too small falls back to the CPU.
         let gpu = GpuRenderer::new().map_err(|e| e.to_string()).and_then(|mut gpu| {

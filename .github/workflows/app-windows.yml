@@ -63,6 +63,10 @@ jobs:
       - name: npm ci
         run: npm ci
 
+      - name: RAW samples (the smoke test decodes one in the Rust engine)
+        shell: bash
+        run: bash scripts/fetch-fixtures.sh
+
       - name: Build the app and the installers (npm run tauri:build)
         run: npm run tauri:build
 

@@ -1,4 +1,5 @@
 import * as UTIF from "utif";
+import { nativeEngine } from "@/lib/nativeEngine";
 import type { FileKind, Photo } from "@/modules/catalog/types";
 import { downscaleImage, srgb8ToWorking } from "@/modules/develop/pipeline/convert";
 import type { FloatImage } from "@/modules/develop/pipeline/image";
@@ -180,6 +181,12 @@ export interface DecodedForDevelop {
 export async function decodeForDevelop(blob: Blob, kind: FileKind, maxSize = Infinity): Promise<DecodedForDevelop> {
   if (kind === "raw") {
     const bytes = new Uint8Array(await blob.arrayBuffer());
+    // In the installable app the Rust engine decodes (same LibRaw settings, native speed).
+    const native = nativeEngine();
+    if (native) {
+      const { image, photo } = await native.decode(bytes, { raw: true, maxSize });
+      return { image, fullWidth: photo.width, fullHeight: photo.height };
+    }
     // Half-size RAW decoding is ample for screen previews and roughly four times faster.
     const { image } = await decodeRaw(bytes, { halfSize: maxSize <= 3000 });
     const fullWidth = maxSize <= 3000 ? image.width * 2 : image.width;

@@ -9,6 +9,8 @@ device, there is no server and nothing in it costs money.
 | ---- | -------- |
 | `tauri.conf.json` | App name, window, Content Security Policy, bundle settings |
 | `src/lib.rs` | The app: opens the window, gives workers their Content Security Policy |
+| `src/commands.rs`, `src/engine.rs` | The Rust photo engine's commands for the page (see below) |
+| `capabilities/main.json` | The only permissions: the engine's commands, for the main window |
 | `icons/` | App icons, generated from `public/icon-512.png` with `npm run tauri -- icon public/icon-512.png` (also writes the Android icons in `gen/android`) |
 | `gen/android/` | Android Studio project, made by `tauri android init` (Tauri CLI 2.13.1) and committed |
 | `gen/apple/` | Xcode project, made by `tauri ios init` on a Mac; not committed yet (CI generates it) |
@@ -40,9 +42,63 @@ not an allowed source"). The page itself never may use eval.
 check policy-related changes with a build (`npm run tauri:build -- --no-bundle` and
 `npm run test:tauri`).
 
-**Permissions.** The app exposes no commands and grants no capabilities (there is no
-`capabilities/` directory), so the page cannot call into the app or the system beyond what a
-browser allows. Add a capability only together with a feature that needs it.
+The page's `connect-src` also allows `ipc:` and `http://ipc.localhost`: Tauri's IPC is a `fetch`
+to `ipc://localhost/<command>` (macOS, Linux, iOS) or `http://ipc.localhost/<command>` (Windows,
+Android). Tauri does not add these itself; without them every call silently falls back to the
+slower `postMessage` channel, which cannot carry raw bytes.
+
+**Permissions.** The page may call the photo engine's four commands and nothing else: `build.rs`
+declares them, so Tauri generates an `allow-<command>` permission for each and refuses any command
+a capability does not grant (without that declaration, app commands would be open to every
+window). `capabilities/main.json` grants them to the `main` window; no core or plugin permission
+is granted, so the page cannot reach files, windows or the shell. Add a capability only together
+with a feature that needs it.
+
+## The Rust engine
+
+Inside the app, RAW files are decoded by the Rust core (`native/crates`: `pe-raw` with LibRaw
+0.23, `pe-develop`) instead of LibRaw compiled to WebAssembly. The page uses it through
+`src/lib/nativeEngine.ts`, which is `null` in a browser (and on Android, below), so the web build
+keeps its WebAssembly/WebGL path. Today it is wired into `decodeForDevelop`
+(`src/modules/import/decode.ts`): the RAW decode for Develop, export and Auto Tone.
+
+| Command | In | Out |
+| ------- | -- | --- |
+| `open_photo` | the photo's bytes as the raw request body; headers `x-photo-kind: raw\|image`, optional `x-max-size` | JSON: full and preview size, camera, decode time |
+| `preview_pixels` | – | raw bytes: the preview, linear Rec.2020 RGB `u16` (LibRaw's output format) |
+| `render_preview` | `{ settings }`: the page's `DevelopSettings` JSON | raw bytes: RGBA8 sRGB at preview size, GPU (wgpu) or CPU |
+| `engine_info` | – | JSON: renderer (GPU name or "CPU"), why the GPU is not used, LibRaw version |
+
+- **Bytes, not paths.** The page already holds the file the user picked or dropped, so it sends
+  the bytes. The app needs no file-system access, and the page cannot make it read any other
+  file; a path from the page would have to be checked against what the user picked, which a
+  dialog plugin and scope would have to enforce.
+- **One session per window**, freed when the window closes. Work runs on Tauri's blocking thread
+  pool, never on the main thread; `nativeEngine.ts` queues calls so that one caller's open and
+  pixels cannot interleave with another's.
+- **GPU with CPU fallback** (`pe_develop::preview::PreviewRenderer`, shared with `pe-ffi`): the GPU
+  is opened at the first render, and the CPU renderer takes over when there is none.
+- `render_preview` renders what `pe-develop` supports so far (light, colour, curves, mixer,
+  grading, vignette, grain, profiles; no crop, detail or masks yet), so the Develop view still
+  renders with WebGL. It moves to Rust as those stages are ported (`native/PROGRESS.md`, M3).
+- Android: Tauri cannot pass raw request bodies there yet, so the adapter is off on Android and
+  the WebAssembly decoder is used.
+
+**Why `src-tauri` is not a member of the `native/` workspace.** The Tauri CLI expects `src-tauri`
+to be its own Cargo project (its `Cargo.lock`, `target/` and release profile), and `native/`
+builds libraries for Swift and Kotlin with its own profiles and pinned toolchain. Path
+dependencies keep both independent: `cargo test` works in each directory, and neither changes the
+other's build. The cost is a second lock file (the same `wgpu`/`image` versions resolve in both;
+check when updating) and a second compile of the engine crates.
+
+Without the RAW samples (`npm run fixtures`) the RAW test in `src/engine.rs` prints `NOT RUN`.
+
+**Measured** (Linux container, 4 cores, llvmpipe, Canon 5D Mark II CR2, same web view; the smoke
+test prints these): Develop decode (half size, 1409 × 938) 0.9 s through the engine vs 1.0–1.2 s
+with WebAssembly; one rendered frame incl. transfer ≈ 80–100 ms, like WebGL on llvmpipe. The full-
+resolution decode (export) is slower through the engine, 5.5 s vs 3.3 s: LibRaw itself takes 2.2 s,
+but WebKitGTK's IPC moves only ~55 MB/s, and 21 MP of 16-bit RGB are 127 MB. Large images should
+stay in Rust (export in Rust, T8) rather than cross the IPC.
 
 ## Every platform: what you need
 
@@ -163,8 +219,9 @@ workflow generates it and uploads it as the artefact `ios-xcode-project`.
 
 ## Not done yet
 
-- The heavy image work still runs in the web view (WebGL2 + WebAssembly); it moves to the Rust
-  core in `native/crates` step by step (docs/NATIVE_PLAN.md §10).
+- RAW decoding for Develop runs in Rust; import previews (embedded JPEGs via LibRaw WebAssembly)
+  and the develop rendering still run in the web view (WebGL2 + WebAssembly). They move to the
+  Rust core in `native/crates` step by step (docs/NATIVE_PLAN.md §10).
 - The cloud libraries (Supabase, Anthropic SDK) are still in the local bundle as unreachable code;
   the policy blocks every other host regardless.
 - Android, Windows, macOS and iOS builds exist only in CI (this build machine has no Android SDK,

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "The photo engine for the main window, and nothing else (no file system, no core plugins).",
+  "windows": ["main"],
+  "permissions": ["allow-open-photo", "allow-preview-pixels", "allow-render-preview", "allow-engine-info"]
+}

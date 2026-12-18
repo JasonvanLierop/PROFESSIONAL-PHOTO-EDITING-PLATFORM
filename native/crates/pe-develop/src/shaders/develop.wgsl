@@ -3,6 +3,9 @@
 // the other shader files. Keep them in step with cpu/; tests/gpu_matches_cpu.rs fails when they
 // drift.
 //
+// The first pass resamples the source through crop, perspective and lens corrections
+// (geometry.wgsl); the other passes read the image of the pass before, at the output size.
+//
 // Entry points (one compute pipeline each, see pipeline.rs for the pass order):
 //   develop_to_image / develop_to_output  per-pixel stages pass_args.mode.x ..= pass_args.mode.y (this file)
 //   noise_reduction                       noise_reduction.wgsl
@@ -28,8 +31,21 @@ struct Params {
     out0: vec4<f32>,
     out1: vec4<f32>,
     out2: vec4<f32>,
-    // x: width, y: height (= output size), z: 1 when float results are written too.
+    // x: width, y: height (of the output, i.e. the crop), z: 1 when float results are written too.
     dims: vec4<u32>,
+    // Geometry, see geometry.wgsl. xy: source width and height; z: 1 when every output pixel
+    // maps onto its own source pixel (GeometryParams::is_identity).
+    src_dims: vec4<u32>,
+    // Crop rectangle in source pixels: xy centre, zw size.
+    geo_crop: vec4<f32>,
+    // x: cos, y: sin of the straighten angle; z: distortion coefficient; w: lens vignetting.
+    geo_lens: vec4<f32>,
+    // Rows of the inverse perspective homography, xyz used.
+    geo_h0: vec4<f32>,
+    geo_h1: vec4<f32>,
+    geo_h2: vec4<f32>,
+    // x: red, y: blue CA scale; z: half-diagonal of the source; w: 1 when the CA scales are not 1.
+    geo_ca: vec4<f32>,
     // x: colour mixer active, y: black & white, z: colour grading active, w: point colour count.
     flags: vec4<u32>,
     // x: saturation, y: vibrance, z: calibration shadow tint.
@@ -79,7 +95,8 @@ struct PassArgs {
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<uniform> pass_args: PassArgs;
-// Input image: the linear source for the first pass, else the encoded result of the pass before.
+// Input image: the linear source (source size) for the first pass, else the encoded result of the
+// pass before (output size).
 @group(0) @binding(2) var<storage, read> img_in: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> lut: array<f32>;
 // RGBA8 (sRGB-encoded output space), one u32 per pixel, for display.
@@ -124,9 +141,10 @@ fn to_output(e: vec3<f32>) -> vec3<f32> {
     return clamp(vec3<f32>(encode1(o.r), encode1(o.g), encode1(o.b)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// The stages of this pass on one pixel. The first pass reads the linear source.
+// The stages of this pass on one pixel. The first pass resamples the linear source.
 fn develop_pixel(pixel: vec2<u32>, i: u32) -> vec3<f32> {
-    var c = img_in[i].rgb;
+    var c: vec3<f32>;
+    if (pass_args.mode.x == 0u) { c = geometry_sample(pixel); } else { c = img_in[i].rgb; }
     for (var stage = pass_args.mode.x; stage <= pass_args.mode.y; stage++) {
         switch stage {
             case 0u: { c = linear_stage(c); }

@@ -23,6 +23,7 @@ use crate::LinearImage;
 /// The shader modules, concatenated (WGSL has no includes; declaration order does not matter).
 const SHADER: &str = concat!(
     include_str!("shaders/develop.wgsl"),
+    include_str!("shaders/geometry.wgsl"),
     include_str!("shaders/color.wgsl"),
     include_str!("shaders/color_stage.wgsl"),
     include_str!("shaders/final_stage.wgsl"),
@@ -142,6 +143,11 @@ struct GpuParams {
     lin: [[f32; 4]; 3],
     out: [[f32; 4]; 3],
     dims: [u32; 4],
+    src_dims: [u32; 4],
+    geo_crop: [f32; 4],
+    geo_lens: [f32; 4],
+    geo_inv_h: [[f32; 4]; 3],
+    geo_ca: [f32; 4],
     flags: [u32; 4],
     color: [f32; 4],
     hsl_hue: [[f32; 4]; 2],
@@ -170,6 +176,7 @@ impl GpuParams {
     fn new(p: &RenderParams, to_output: &Mat3, with_floats: bool, atmosphere: Vec3, planes: &PlaneLayout) -> Self {
         let bands = |v: &[f64; 8]| -> [[f32; 4]; 2] { std::array::from_fn(|half| std::array::from_fn(|i| v[half * 4 + i] as f32)) };
         let grade = |g: &GradeParams| [g.tint[0] as f32, g.tint[1] as f32, g.tint[2] as f32, g.lum as f32];
+        let geo = &p.geometry;
         let mut points = [GpuPointColor::default(); MAX_POINT_COLORS];
         let count = p.point_colors.len().min(MAX_POINT_COLORS);
         for (slot, pc) in points.iter_mut().zip(&p.point_colors) {
@@ -181,7 +188,18 @@ impl GpuParams {
         GpuParams {
             lin: rows(&p.linear_matrix),
             out: rows(to_output),
-            dims: [p.out_width, p.out_height, with_floats as u32, 0],
+            dims: [geo.out_width, geo.out_height, with_floats as u32, 0],
+            src_dims: [geo.src_width, geo.src_height, geo.is_identity() as u32, 0],
+            geo_crop: [geo.crop_center[0] as f32, geo.crop_center[1] as f32, geo.crop_size[0] as f32, geo.crop_size[1] as f32],
+            // sin/cos on the CPU: GPU trigonometry can be imprecise.
+            geo_lens: [geo.crop_angle.cos() as f32, geo.crop_angle.sin() as f32, geo.distortion_k as f32, geo.lens_vignette as f32],
+            geo_inv_h: rows(&geo.inverse_homography),
+            geo_ca: [
+                geo.ca_scale_red as f32,
+                geo.ca_scale_blue as f32,
+                geo.radius as f32,
+                geo.has_ca() as u32 as f32,
+            ],
             flags: [p.hsl_active as u32, p.bw_enabled as u32, p.grade_active as u32, count as u32],
             color: [p.saturation as f32, p.vibrance as f32, p.shadow_tint as f32, 0.0],
             hsl_hue: bands(&p.hsl_hue),
@@ -333,16 +351,10 @@ impl GpuRenderer {
             .request_device(&wgpu::DeviceDescriptor { label: Some("pe-develop"), required_limits, ..Default::default() })
             .await
             .map_err(|e| GpuError::Device(e.to_string()))?;
-        let descriptor =
-            wgpu::ShaderModuleDescriptor { label: Some("develop.wgsl"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) };
-        // wgpu guards every loop against running forever. Direct3D 12's default shader compiler
-        // (FXC) fails on those guards ("forced to unroll loop, but unrolling failed"), so on
-        // Windows every render failed. Our shaders are our own code and every loop is bounded by
-        // counts this module sets, so the guard is dropped; buffer bounds checks stay on.
-        let checks = wgpu::ShaderRuntimeChecks { force_loop_bounding: false, ..wgpu::ShaderRuntimeChecks::checked() };
-        // SAFETY: the shaders never index out of bounds unchecked (bounds checks remain enabled)
-        // and contain no unbounded loops: see the loop bounds in src/shaders/*.wgsl.
-        let module = unsafe { device.create_shader_module_trusted(descriptor, checks) };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("develop.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
         let pipeline = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
@@ -395,10 +407,10 @@ impl GpuRenderer {
     /// Renders the uploaded source. `with_floats` also returns the float results (for tests).
     pub fn render(&mut self, p: &RenderParams, output_space: ColorSpace, with_floats: bool) -> Result<GpuOutput, GpuError> {
         let src = self.source.as_ref().ok_or(GpuError::NoSource)?;
-        let (w, h) = (src.width, src.height);
-        // Crop is not ported yet: the output is the source size.
-        assert_eq!((p.out_width, p.out_height), (w, h), "render params were built for another image size");
+        p.assert_source_size(src.width, src.height);
+        let (w, h) = p.output_size();
         let pixels = w as u64 * h as u64;
+        // The crop is never larger than the source, so only the float output can exceed a limit.
         if with_floats && pixels > self.max_pixels() {
             return Err(GpuError::TooLarge { pixels, max_pixels: self.max_pixels() });
         }

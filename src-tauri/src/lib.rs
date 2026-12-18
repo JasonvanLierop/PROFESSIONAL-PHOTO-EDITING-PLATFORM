@@ -1,18 +1,25 @@
 //! The installable app: one window showing the static export of the web interface (`../out`),
-//! served by Tauri from inside the app. No commands are exposed to the page and no capabilities
-//! are granted (there is no `capabilities/` directory): the interface runs as in a browser, fully
-//! on the device.
+//! served by Tauri from inside the app, fully on the device. The page may call only the photo
+//! engine's commands (`commands.rs`, granted in `capabilities/main.json`).
 //!
 //! Content Security Policy: Tauri sends the policy from `tauri.conf.json` with every HTML page,
 //! but with nothing else. A Web Worker, however, runs under the policy its own script is served
 //! with, so without help every worker would run unrestricted. `worker_policy` gives every other
 //! response the page's policy, plus `'unsafe-eval'` for LibRaw's worker alone (its WebAssembly
 //! bindings are generated with `new Function`); the web build does the same in `next.config.ts`.
+//! The page's `connect-src` allows `ipc:` and `http://ipc.localhost` (the latter on Windows and
+//! Android): Tauri's IPC fetches from there, and would otherwise fall back to slower messages.
+
+mod commands;
+mod engine;
 
 use std::collections::HashMap;
 
 use tauri::http::HeaderValue;
 use tauri::utils::config::{Csp, CspDirectiveSources};
+use tauri::{Manager, WindowEvent};
+
+use commands::Engines;
 
 /// LibRaw's worker script (copied to `public/vendor` by `scripts/copy-vendor.mjs`).
 const LIBRAW_WORKER: &str = "/vendor/libraw/worker.js";
@@ -20,6 +27,13 @@ const LIBRAW_WORKER: &str = "/vendor/libraw/worker.js";
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(Engines::default())
+        .invoke_handler(tauri::generate_handler![commands::open_photo, commands::preview_pixels, commands::render_preview, commands::engine_info])
+        .on_window_event(|window, event| {
+            if let WindowEvent::Destroyed = event {
+                window.state::<Engines>().remove(window.label());
+            }
+        })
         .setup(|app| {
             // The window is declared in tauri.conf.json with `"create": false` and built here, so
             // that its responses pass through `worker_policy`.
@@ -88,8 +102,8 @@ mod tests {
         let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let csp: Csp = serde_json::from_value(config["app"]["security"]["csp"].clone()).unwrap();
         let policy = worker_policy(&csp, "/");
-        // Nothing outside the app: no host in any directive.
-        assert!(!policy.contains("http"), "{policy}");
+        // Nothing outside the app: no host in any directive but Tauri's IPC endpoint.
+        assert!(!policy.replace("http://ipc.localhost", "").contains("http"), "{policy}");
         assert_eq!(script_src(&policy), "script-src 'self' 'wasm-unsafe-eval'");
     }
 }

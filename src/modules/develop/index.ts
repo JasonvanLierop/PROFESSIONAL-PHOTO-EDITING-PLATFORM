@@ -20,7 +20,7 @@ export type { Histogram } from "./histogram";
 export { COMPONENT_LABELS, LOCAL_SLIDERS, brushUsage, newComponent, newMask, strokeFits } from "./masks";
 export type { BrushStroke, ComponentMode, ComponentType, LinearComponent, Mask, MaskComponent, RadialComponent } from "./masks";
 export { imageToOutput, outputToImage } from "./pipeline/geometry";
-export { downscaleImage } from "./pipeline/convert";
+export { downscaleImage, linear16ToWorking } from "./pipeline/convert";
 export type { FloatImage } from "./pipeline/image";
 export type { PixelRect } from "./pipeline/window";
 export { buildRenderParams } from "./pipeline/params";

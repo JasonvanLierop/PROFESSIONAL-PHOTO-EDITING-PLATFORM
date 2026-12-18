@@ -2,23 +2,32 @@
 
 var<private> BAND_HUES: array<f32, 8> = array<f32, 8>(0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 270.0, 300.0);
 
-// Weights of the eight colour bands for a hue, as two vec4s (bands 0–3 and 4–7).
+// Weights of the eight colour bands for a hue, as two vec4s (bands 0–3 and 4–7): the band the
+// hue falls in and the next one share the weight linearly. Written without a loop that indexes a
+// local array, because Direct3D's FXC compiler cannot compile that ("forced to unroll loop").
 fn band_weights(hue: f32) -> array<vec4<f32>, 2> {
     var out: array<vec4<f32>, 2>;
-    for (var i = 0u; i < 8u; i++) {
-        let a = BAND_HUES[i];
-        var b = 360.0;
-        if (i + 1u < 8u) { b = BAND_HUES[i + 1u]; }
-        if (hue >= a && hue < b) {
-            let t = (hue - a) / (b - a);
-            out[i / 4u][i % 4u] = 1.0 - t;
-            let j = (i + 1u) % 8u;
-            out[j / 4u][j % 4u] += t;
-            return out;
-        }
+    if (!(hue >= 0.0 && hue < 360.0)) {
+        out[0].x = 1.0;
+        return out;
     }
-    out[0].x = 1.0;
+    let lo = vec4<f32>(BAND_HUES[0], BAND_HUES[1], BAND_HUES[2], BAND_HUES[3]);
+    let hi = vec4<f32>(BAND_HUES[4], BAND_HUES[5], BAND_HUES[6], BAND_HUES[7]);
+    let h = vec4<f32>(hue);
+    let i = count_true(h >= lo) + count_true(h >= hi) - 1u;
+    let a = BAND_HUES[i];
+    var b = 360.0;
+    if (i < 7u) { b = BAND_HUES[i + 1u]; }
+    let t = (hue - a) / (b - a);
+    let j = (i + 1u) % 8u;
+    let lanes = vec4<u32>(0u, 1u, 2u, 3u);
+    out[0] = select(vec4<f32>(0.0), vec4<f32>(1.0 - t), lanes == vec4<u32>(i)) + select(vec4<f32>(0.0), vec4<f32>(t), lanes == vec4<u32>(j));
+    out[1] = select(vec4<f32>(0.0), vec4<f32>(1.0 - t), lanes + 4u == vec4<u32>(i)) + select(vec4<f32>(0.0), vec4<f32>(t), lanes + 4u == vec4<u32>(j));
     return out;
+}
+
+fn count_true(v: vec4<bool>) -> u32 {
+    return dot(select(vec4<u32>(0u), vec4<u32>(1u), v), vec4<u32>(1u));
 }
 
 // Σ weights[i] · values[i] over the eight bands.

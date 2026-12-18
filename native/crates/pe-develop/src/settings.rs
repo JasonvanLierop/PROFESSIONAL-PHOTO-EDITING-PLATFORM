@@ -299,6 +299,68 @@ pub struct Calibration {
     pub blue_saturation: f64,
 }
 
+/// Lens corrections. All -100..100 except `chromatic_aberration` (0..100).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Optics {
+    /// Set by the preset importer; the renderer does not read it.
+    pub lens_profile: bool,
+    /// Positive corrects barrel distortion.
+    pub distortion: f64,
+    /// Positive brightens the corners (lens vignetting correction).
+    pub vignetting: f64,
+    /// Amount of the automatic lateral CA correction (needs a measurement of the image).
+    pub chromatic_aberration: f64,
+    /// Manual red/cyan and blue/yellow fringe correction.
+    pub ca_red_cyan: f64,
+    pub ca_blue_yellow: f64,
+}
+
+/// Perspective (Transform panel).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Geometry {
+    /// -100..100 keystone corrections.
+    pub vertical: f64,
+    pub horizontal: f64,
+    /// -10..10 degrees.
+    pub rotate: f64,
+    /// 50..150 %.
+    pub scale: f64,
+    /// -100..100.
+    pub aspect: f64,
+    /// -100..100 % of the half frame.
+    pub offset_x: f64,
+    pub offset_y: f64,
+}
+
+impl Default for Geometry {
+    fn default() -> Self {
+        Geometry { vertical: 0.0, horizontal: 0.0, rotate: 0.0, scale: 100.0, aspect: 0.0, offset_x: 0.0, offset_y: 0.0 }
+    }
+}
+
+/// Crop rectangle (fractions 0..1 of the transformed image) and straighten angle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Crop {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    /// Straighten angle in degrees, -45..45.
+    pub angle: f64,
+    /// The crop tool's aspect lock ("original", "free", "3:2", …). The rectangle already obeys
+    /// it, so the renderer does not read it.
+    pub aspect: String,
+}
+
+impl Default for Crop {
+    fn default() -> Self {
+        Crop { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0, angle: 0.0, aspect: "original".into() }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DevelopSettings {
@@ -314,7 +376,10 @@ pub struct DevelopSettings {
     pub color_grading: ColorGrading,
     pub effects: Effects,
     pub detail: Detail,
+    pub optics: Optics,
     pub calibration: Calibration,
+    pub geometry: Geometry,
+    pub crop: Crop,
 }
 
 impl Default for DevelopSettings {
@@ -332,12 +397,15 @@ impl Default for DevelopSettings {
             color_grading: ColorGrading::default(),
             effects: Effects::default(),
             detail: Detail::default(),
+            optics: Optics::default(),
             calibration: Calibration::default(),
+            geometry: Geometry::default(),
+            crop: Crop::default(),
         }
     }
 }
 
-fn clamp_or_zero(v: f64, min: f64, max: f64) -> f64 {
+pub(crate) fn clamp_or_zero(v: f64, min: f64, max: f64) -> f64 {
     if v.is_finite() {
         v.clamp(min, max)
     } else {
@@ -407,6 +475,19 @@ impl DevelopSettings {
             -100.0,
             100.0,
         );
+
+        let o = &mut s.optics;
+        clamp_all([&mut o.distortion, &mut o.vignetting, &mut o.ca_red_cyan, &mut o.ca_blue_yellow], -100.0, 100.0);
+        o.chromatic_aberration = clamp_or_zero(o.chromatic_aberration, 0.0, 100.0);
+        let g = &mut s.geometry;
+        clamp_all([&mut g.vertical, &mut g.horizontal, &mut g.aspect, &mut g.offset_x, &mut g.offset_y], -100.0, 100.0);
+        g.rotate = clamp_or_zero(g.rotate, -10.0, 10.0);
+        // As in the web app a non-finite scale becomes 0, which leaves the perspective untouched
+        // (see params.rs: a singular homography is replaced by the identity).
+        g.scale = clamp_or_zero(g.scale, 50.0, 150.0);
+        let c = &mut s.crop;
+        clamp_all([&mut c.left, &mut c.top, &mut c.right, &mut c.bottom], 0.0, 1.0);
+        c.angle = clamp_or_zero(c.angle, -45.0, 45.0);
         s
     }
 }
@@ -416,7 +497,7 @@ const WEB_DEFAULTS: &str = include_str!("../tests/golden/default-settings.json")
 
 /// Settings (dotted paths) this port renders completely. Everything else must be at its
 /// default value; `profile` and `whiteBalance.mode` are checked separately below.
-const SUPPORTED_PATHS: [&str; 15] = [
+const SUPPORTED_PATHS: [&str; 22] = [
     "profile",
     "profileAmount",
     "whiteBalance.temperature",
@@ -431,12 +512,21 @@ const SUPPORTED_PATHS: [&str; 15] = [
     "effects",
     "detail",
     "calibration",
+    "geometry",
+    "crop",
+    "optics.lensProfile",
+    "optics.distortion",
+    "optics.vignetting",
+    "optics.caRedCyan",
+    "optics.caBlueYellow",
+    // Not `optics.chromaticAberration`: its correction is measured from the image
+    // (`measureLateralCa` in auto.ts), which is not ported yet.
     // Only "auto" changes the render (checked below); "asShot" and "custom" render alike.
     "whiteBalance.mode",
 ];
 
 /// Dotted paths of settings that differ from the web app's defaults but are not rendered by
-/// this port yet (for example `optics.distortion`), plus settings it renders only in part
+/// this port yet (for example `masks`), plus settings it renders only in part
 /// (a profile it does not know, automatic white balance).
 pub fn unsupported_settings(settings: &Value) -> Vec<String> {
     let defaults: Value = serde_json::from_str(WEB_DEFAULTS).expect("embedded defaults are valid JSON");
@@ -505,13 +595,17 @@ mod tests {
         v["effects"]["vignette"]["amount"] = (-40).into();
         v["detail"]["sharpening"]["amount"] = 40.into();
         v["optics"]["distortion"] = 20.into();
+        v["optics"]["chromaticAberration"] = 50.into();
+        v["crop"]["angle"] = 3.into();
+        v["geometry"]["vertical"] = 30.into();
+        v["retouch"] = serde_json::json!([{ "x": 0.5 }]);
         v["profile"] = "my-own-profile".into();
         v["whiteBalance"]["mode"] = "auto".into();
         v["light"]["exposure"] = 1.into();
         v["colorGrading"]["global"]["saturation"] = 20.into();
         let mut list = unsupported_settings(&v);
         list.sort();
-        assert_eq!(list, ["optics.distortion", "profile", "whiteBalance.mode"]);
+        assert_eq!(list, ["optics.chromaticAberration", "profile", "retouch", "whiteBalance.mode"]);
     }
 
     #[test]
