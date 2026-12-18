@@ -17,8 +17,9 @@ wgsl="$out/develop.wgsl"
 (cd "$crate/src" && cat $sources) > "$wgsl"
 
 entries=$(grep -A1 '^@compute' "$wgsl" | grep -o '^fn [a-z_0-9]*' | cut -d' ' -f2)
+[[ -n "$entries" ]] || { echo "no compute entry points found" >&2; exit 1; }
 for entry in $entries; do
   naga --shader-model 51 --entry-point "$entry" --shader-stage compute "$wgsl" "$out/$entry.hlsl"
-  echo "$entry" >> "$out/entries.txt"
 done
+echo "$entries" > "$out/entries.txt"
 echo "translated $(wc -l < "$out/entries.txt") entry points: $(echo $entries)"

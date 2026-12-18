@@ -6,6 +6,15 @@ name: app-apple
 # Manual only: hosted macOS runners were not acquired for this repository (see native/PROGRESS.md).
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner image (arm64 runners can be short on capacity)"
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-15-intel
+          - macos-26
 
 permissions:
   contents: read
@@ -16,12 +25,14 @@ concurrency:
 
 jobs:
   macos:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
 
       - uses: ./.github/actions/setup-rust
+        with:
+          targets: aarch64-apple-darwin x86_64-apple-darwin
 
       - uses: actions/setup-node@v5
         with:
@@ -35,19 +46,20 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             src-tauri/target/
-            !src-tauri/target/release/bundle
+            !src-tauri/target/universal-apple-darwin/release/bundle
           key: app-macos-${{ hashFiles('src-tauri/Cargo.lock', 'native/rust-toolchain.toml') }}
           restore-keys: app-macos-
 
       - name: npm ci
         run: npm ci
 
+      # Universal (Apple Silicon + Intel), so the app runs natively on any Mac whichever runner built it.
       - name: Build the app and the disk image (npm run tauri:build)
-        run: npm run tauri:build -- --bundles app,dmg
+        run: npm run tauri:build -- --target universal-apple-darwin --bundles app,dmg
 
       # An artefact does not keep file modes or symlinks; ditto zips the .app as macOS expects.
       - name: Zip the .app
-        working-directory: src-tauri/target/release/bundle/macos
+        working-directory: src-tauri/target/universal-apple-darwin/release/bundle/macos
         run: for app in *.app; do ditto -c -k --keepParent "$app" "$app.zip"; done
 
       - name: Upload the app
@@ -55,14 +67,14 @@ jobs:
         with:
           name: photo-editor-macos
           path: |
-            src-tauri/target/release/bundle/macos/*.app.zip
-            src-tauri/target/release/bundle/dmg/*.dmg
+            src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.zip
+            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
 
   ios:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
