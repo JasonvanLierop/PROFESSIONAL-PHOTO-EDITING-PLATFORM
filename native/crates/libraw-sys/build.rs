@@ -1,9 +1,9 @@
 //! Compiles the vendored LibRaw (vendor/LibRaw) and src/shim.cpp into one static library.
 //!
-//! Built without optional dependencies (zlib, libjpeg, LCMS, Adobe DNG SDK, RawSpeed): see
-//! README.md for what that leaves out. Thread safety needs no flag: unless LIBRAW_NOTHREADS is
-//! defined, LibRaw keeps all decoder state per processor, so separate processors may run on
-//! separate threads.
+//! Built with zlib (deflate-compressed DNGs, from the libz-sys crate) and without the other
+//! optional dependencies (libjpeg, LCMS, Adobe DNG SDK, RawSpeed): see README.md for what that
+//! leaves out. Thread safety needs no flag: unless LIBRAW_NOTHREADS is defined, LibRaw keeps all
+//! decoder state per processor, so separate processors may run on separate threads.
 
 use std::path::{Path, PathBuf};
 
@@ -21,7 +21,16 @@ fn main() {
         .cpp(true)
         .include(LIBRAW)
         .files(&sources)
-        .warnings(false);
+        .warnings(false)
+        .define("USE_ZLIB", None);
+    // zlib.h: libz-sys passes the include directories of the zlib it built or found (a
+    // comma-separated list). None on Android, where it links the system's zlib without looking:
+    // the header is then in the NDK's sysroot.
+    if let Ok(dirs) = std::env::var("DEP_Z_INCLUDE") {
+        for dir in dirs.split(',') {
+            build.include(dir);
+        }
+    }
     if target_os == "windows" {
         // Static library: no __declspec(dllimport) on the API. LibRaw uses winsock for ntohs etc.
         build.define("LIBRAW_NODLL", None);

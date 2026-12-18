@@ -10,3 +10,7 @@ publish.workspace = true
 pe-develop = { path = "../pe-develop" }
 libraw-sys.workspace = true
 image.workspace = true
+
+[dev-dependencies]
+# Writes the deflate streams of the floating-point DNGs the tests build.
+flate2 = "1"

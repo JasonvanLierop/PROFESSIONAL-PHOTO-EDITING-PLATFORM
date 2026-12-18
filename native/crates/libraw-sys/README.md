@@ -38,34 +38,74 @@ libclang, CMake or system LibRaw is needed. Defines:
 
 - none for threads: without `LIBRAW_NOTHREADS`, LibRaw keeps decoder state per processor, so one
   processor per thread is safe. No OpenMP.
+- `USE_ZLIB`: deflate-compressed DNGs (see below). zlib comes from the
+  [`libz-sys`](https://crates.io/crates/libz-sys) crate with its `static` feature, which builds
+  the zlib sources it bundles with `cc` as well, and passes the header's folder to `build.rs`
+  (`DEP_Z_INCLUDE`). Its symbols are hidden (`-fvisibility=hidden`), so they cannot clash with a
+  system zlib that other libraries of the app load. Two exceptions, both decided by libz-sys:
+  on Android it links the system's `libz.so` (part of the NDK and of every Android release; the
+  header is in the NDK's sysroot), and on Windows it takes vcpkg's zlib if vcpkg is set up
+  (`VCPKG_ROOT` or `vcpkg integrate install`) and has zlib installed (`VCPKGRS_DISABLE=1` turns
+  this off); CI's runners have neither, so there it builds its own.
 - Windows: `LIBRAW_NODLL` (static library) and `ws2_32` for winsock's byte-order functions.
 - Fuzzing only (`--cfg fuzzing`, set by cargo-fuzz in `native/fuzz`): compiled with clang,
   `-fsanitize=fuzzer-no-link` and the Rust code's sanitizer, so libFuzzer sees LibRaw's coverage
-  and AddressSanitizer checks LibRaw's memory accesses too.
+  and AddressSanitizer checks LibRaw's memory accesses too. zlib itself is not instrumented
+  (libz-sys compiles it with its own flags); it is fuzzed upstream (OSS-Fuzz). LibRaw's code that
+  sizes zlib's buffers is.
 
 C++ runtime: `cc` links libc++ on Apple targets, libstdc++ on Linux and MinGW, the MSVC runtime
 on MSVC, and **`libc++_shared`** on Android, so the Android app must bundle `libc++_shared.so`
 (the NDK and Tauri's Android build do this), or build with `CXXSTDLIB=c++_static`.
 
-| Target | Status (2026-12-16) |
+| Target | Status (2026-12-18, with zlib) |
 |---|---|
-| x86_64 Linux | built and tested (all pe-raw tests, five RAW fixtures) |
-| x86_64 Windows GNU (MinGW-w64) | cross-built and linked (`pe-cli.exe`); not run (Wine does not start in our sandbox) |
-| aarch64 macOS | LibRaw + shim compile (zig's macOS headers and libc++); not linked or run |
+| x86_64 Linux | built and tested (all pe-raw tests, five RAW fixtures, deflate DNGs) |
+| x86_64 Windows GNU (MinGW-w64) | cross-built and linked (pe-raw's test executables, zlib static: no zlib DLL imported); not run (Wine does not start in our sandbox) |
+| aarch64 macOS | LibRaw + shim + zlib compile (zig's macOS headers and libc++); not linked or run |
 | 32-bit ARM Linux (musl) | compiles, including the layout assertions on a 32-bit target |
-| Windows MSVC, iOS, Android | not built yet (no MSVC/Windows SDK, Xcode or NDK here). Nothing MSVC-specific is in our build: no GCC-only flags, `cc` passes `/EHsc` and `/W0`, and upstream LibRaw ships its own MSVC build files |
+| Windows MSVC, iOS, Android | not built here (no MSVC/Windows SDK, Xcode or NDK); CI builds them: native-windows (MSVC, on push), app-android (NDK, on push), native-macos and app-apple (macOS and iOS, manual). Nothing MSVC-specific is in our build: no GCC-only flags, `cc` passes `/EHsc` and `/W0`, and upstream LibRaw ships its own MSVC build files |
 
 Left out on purpose (each needs another C library and is not needed for camera RAW files):
 
 | Option | What it would add |
 |---|---|
-| `USE_ZLIB` | Deflate-compressed DNG (floating-point / HDR-merged DNGs from editors) |
 | `USE_JPEG` | Lossy (JPEG) DNG, as written by "lossy compressed DNG" exports |
 | `USE_DNGSDK` | JPEG XL DNG (DNG 1.7) via the Adobe DNG SDK |
 | `USE_LCMS` | Output to an embedded camera ICC profile (we convert colour ourselves) |
 | `USE_X3FTOOLS`, `USE_6BY9RPI`, RawSpeed, GoPro SDK | Sigma X3F, Raspberry Pi raw, alternative decoders, GoPro |
 
-This matches the previous `rsraw-sys` build, so no file that decoded before stops decoding.
+Apart from zlib this matches the previous `rsraw-sys` build, so no file that decoded before stops
+decoding.
+
+### Deflate-compressed DNGs
+
+LibRaw needs zlib for one decoder only, `deflate_dng_load_raw` (`src/decoders/fp_dng.cpp`).
+Without zlib it is a stub that throws, so such files opened but failed in `unpack` with
+`LIBRAW_DATA_ERROR` ("Corrupted data or unexpected EOF"): an error, never wrong pixels.
+
+What it decodes: DNGs with compression 8 (deflate) and floating-point samples of 16, 24 or 32
+bits, with the floating-point predictor 3, 34894 or 34895, in strips or tiles, as a Bayer
+sensor (one sample) or linear RGB/RGBA (three or four). These are the HDR and panorama merges
+of Lightroom, Camera Raw and HDRMerge. Not decoded, with or without zlib: deflate with integer
+samples (8-bit files are refused when opened, 16-bit ones fail in `unpack`) and JPEG XL DNGs
+(DNG 1.7, would need the Adobe DNG SDK). Camera and phone DNGs are normally uncompressed or
+lossless JPEG, which decode without zlib, or JPEG XL in recent phones.
+
+How LibRaw maps the floats: before demosaicing it converts them to 14-bit integers
+(`convertFloatToInt`), scaling so that the larger of the white level and the brightest sample
+becomes white. HDR highlights above the white level are therefore kept, but the whole image
+comes out darker by as many stops as they reach above it, and very wide merges lose precision in
+the deepest shadows. pe-raw's tests (`tests/float_dng.rs`) pin this behaviour.
+
+Notes for upstream (`deflate_dng_load_raw`, found while testing; memory-safe, but wrong pixels):
+
+- A predictor other than 34894/34895, e.g. 1 (none), is decoded as predictor 3.
+- `uncompress`'s output length is not checked: a valid stream holding less than a tile leaves
+  the previous tile's pixels in its place.
+- A floating-point DNG without a `WhiteLevel` tag gets the integer default `2^bits − 1`, so 16-
+  and 24-bit files decode almost black; the DNG specification's default for floating point
+  is 1.0.
 
 ## Bindings
 
@@ -97,7 +137,10 @@ claiming far more pixels than their bytes can hold: LibRaw fills missing data wi
 AddressSanitizer. First runs (2026-12-18, this snapshot, half size): 30 min on the parsers
 (1.08 M inputs, 339 LibRaw functions incl. 33 `parse_*`) and 14 min on the decoders with 4 MiB
 inputs (CRX, lossless JPEG, Nikon, Sony ARW2): no crashes, leaks, timeouts or excessive
-allocations. Findings that are LibRaw bugs are written up below for upstream.
+allocations. With zlib (2026-12-18): 10 min seeded only with the floating-point DNGs in
+`native/fuzz/seeds/raw` (1.3 M inputs, reaching 90 of `deflate_dng_load_raw`'s 196 edges and 61
+of `uncompressed_fp_dng_load_raw`'s 130): no findings. Findings that are LibRaw bugs are written
+up below for upstream.
 
 Notes for upstream (code review, not reachable through `pe-raw`):
 
