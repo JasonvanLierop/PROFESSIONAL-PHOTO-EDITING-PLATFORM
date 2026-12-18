@@ -8,7 +8,8 @@ publish.workspace = true
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
+# float_roundtrip: numbers in settings JSON parse to exactly the doubles JavaScript reads.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 wgpu.workspace = true
 pollster.workspace = true
 bytemuck.workspace = true

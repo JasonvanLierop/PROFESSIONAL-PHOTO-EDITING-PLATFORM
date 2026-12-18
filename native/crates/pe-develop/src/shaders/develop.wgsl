@@ -8,10 +8,11 @@
 //
 // Entry points (one compute pipeline each, see pipeline.rs for the pass order):
 //   develop_to_image / develop_to_output  per-pixel stages pass_args.mode.x ..= pass_args.mode.y (this file;
-//                                         masks stage in masks.wgsl)
+//                                         masks stage in masks.wgsl, creative stage in creative.wgsl)
 //   noise_reduction                       noise_reduction.wgsl
 //   dark_downsample                       dehaze.wgsl
 //   luma_downsample, blur                 filters.wgsl
+//   light_downsample                      creative.wgsl
 
 const MAX_POINT_COLORS: u32 = 8u;
 
@@ -83,12 +84,35 @@ struct Params {
     sharpen_plane: PlaneInfo,
     // Blurred luma of the colour-stage image for masks with Clarity (zero when unused).
     mask_clarity_plane: PlaneInfo,
+    // Creative looks (creative.wgsl). x: 1 when any look is on, y: 1 when tilt-shift is on.
+    creative_flags: vec4<u32>,
+    // Amounts 0..1: x glow, y halation, z soft focus, w light leak.
+    creative_amounts: vec4<f32>,
+    // x: flare amount, y: duotone amount, z: glow threshold (linear luma), w: half the tilt-shift
+    // band (fraction of the long side).
+    creative_extra: vec4<f32>,
+    // Light leak colour (xyz, linear).
+    leak_color: vec4<f32>,
+    // xy: direction the light leak comes from, zw: flare centre (fraction of the frame).
+    light_dirs: vec4<f32>,
+    // Tilt-shift band: xy a point on its centre line (fraction of the frame), zw its unit normal.
+    tilt: vec4<f32>,
+    // Duotone: chroma of the shadow and highlight hues (xyz, encoded).
+    duo_shadow: vec4<f32>,
+    duo_highlight: vec4<f32>,
+    // Light buffers (three planes each, see creative.wgsl; zero when unused).
+    glow_plane: PlaneInfo,
+    halation_plane: PlaneInfo,
+    soft_plane: PlaneInfo,
+    tilt_near_plane: PlaneInfo,
+    tilt_far_plane: PlaneInfo,
 };
 
 // Per-dispatch arguments, filled by PassArgs in gpu.rs.
 struct PassArgs {
-    // develop: x first stage, y last stage (0 linear, 1 tone, 2 colour, 3 masks, 4 final).
-    // Downsample: x block factor. Blur: x kernel radius, y 1 for the vertical direction.
+    // develop: x first stage, y last stage (0 linear, 1 tone, 2 colour, 3 masks, 4 creative,
+    // 5 final). Downsample: x block factor (light_downsample: y spread). Blur: x kernel radius,
+    // y 1 for the vertical direction.
     mode: vec4<u32>,
     // Plane passes: x input offset, y output offset (in floats), z plane width, w plane height.
     plane: vec4<u32>,
@@ -109,7 +133,7 @@ struct PassArgs {
 // Encoded result of a pass that is not the last one.
 @group(0) @binding(6) var<storage, read_write> img_out: array<vec4<f32>>;
 // The planes the stages read: mask planes uploaded from the CPU (brush, AI selections), then the
-// blurred planes (dark channel, clarity, texture, mask clarity, sharpening).
+// blurred planes (dark channel, clarity, texture, mask clarity, light buffers, sharpening).
 @group(0) @binding(7) var<storage, read> planes: array<f32>;
 // Plane passes: input and output plane.
 @group(0) @binding(8) var<storage, read> plane_in: array<f32>;
@@ -145,19 +169,21 @@ fn to_output(e: vec3<f32>) -> vec3<f32> {
     return clamp(vec3<f32>(encode1(o.r), encode1(o.g), encode1(o.b)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// The stages of this pass on one pixel. The first pass resamples the linear source.
+// Whether this pass runs `stage`.
+fn runs(stage: u32) -> bool {
+    return pass_args.mode.x <= stage && stage <= pass_args.mode.y;
+}
+
+// The stages of this pass on one pixel, in order. The first pass resamples the linear source.
+// No loop over a `switch`: Direct3D's FXC compiler fails on switch statements in loops (#23).
 fn develop_pixel(pixel: vec2<u32>, i: u32) -> vec3<f32> {
     var c: vec3<f32>;
-    if (pass_args.mode.x == 0u) { c = geometry_sample(pixel); } else { c = img_in[i].rgb; }
-    for (var stage = pass_args.mode.x; stage <= pass_args.mode.y; stage++) {
-        switch stage {
-            case 0u: { c = linear_stage(c); }
-            case 1u: { c = tone_stage(c, pixel); }
-            case 2u: { c = color_stage(c, pixel); }
-            case 3u: { c = masks_stage(c, pixel); }
-            default: { c = final_stage(c, pixel); }
-        }
-    }
+    if (pass_args.mode.x == 0u) { c = linear_stage(geometry_sample(pixel)); } else { c = img_in[i].rgb; }
+    if (runs(1u)) { c = tone_stage(c, pixel); }
+    if (runs(2u)) { c = color_stage(c, pixel); }
+    if (runs(3u)) { c = masks_stage(c, pixel); }
+    if (runs(4u)) { c = creative_stage(c, pixel); }
+    if (runs(5u)) { c = final_stage(c, pixel); }
     return c;
 }
 

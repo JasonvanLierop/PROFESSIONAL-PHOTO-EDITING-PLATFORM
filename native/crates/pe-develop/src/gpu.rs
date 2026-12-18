@@ -3,9 +3,9 @@
 //!
 //! The source image is uploaded once ([`GpuRenderer::set_source`]); each render only uploads the
 //! parameters and the tone LUT. Without blur-based settings a render is one dispatch plus the
-//! read-back; each blur pass (noise reduction, dehaze, clarity, texture, mask clarity, sharpening)
-//! adds its own dispatches, in the order of pipeline.rs. Mask planes (brush strokes, AI selections)
-//! are uploaded when they change.
+//! read-back; each blur pass (noise reduction, dehaze, clarity, texture, mask clarity, the light
+//! buffers of the creative looks, sharpening) adds its own dispatches, in the order of
+//! pipeline.rs. Mask planes (brush strokes, AI selections) are uploaded when they change.
 
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
@@ -16,6 +16,7 @@ use wgpu::util::DeviceExt;
 use crate::color::{conversion_matrix, ColorSpace, Mat3, Vec3};
 use crate::cpu::dehaze::{dark_channel_factor, estimate_atmosphere, stats_proxy, DARK_CHANNEL_SIGMA, NO_ATMOSPHERE, STATS_PROXY_SIZE};
 use crate::cpu::filters::{blur_plan, gaussian_kernel, reduced_size, MAX_KERNEL_RADIUS};
+use crate::creative::{LightSet, LightSpec};
 use crate::masks::settings::{MAX_COMPONENTS, MAX_MASKS};
 use crate::masks::MaskPlane;
 use crate::params::{GradeParams, RenderParams, MAX_POINT_COLORS};
@@ -34,6 +35,7 @@ const SHADER: &str = concat!(
     include_str!("shaders/filters.wgsl"),
     include_str!("shaders/noise_reduction.wgsl"),
     include_str!("shaders/masks.wgsl"),
+    include_str!("shaders/creative.wgsl"),
 );
 
 /// Binding numbers of group 0 (see develop.wgsl). Each entry point uses a subset of them.
@@ -86,6 +88,8 @@ struct PlaneLayout {
     clarity: PlaneInfo,
     texture: PlaneInfo,
     mask_clarity: PlaneInfo,
+    /// Light buffers of the creative looks: three planes (red, green, blue) each.
+    light: LightSet<PlaneInfo>,
     sharpen: PlaneInfo,
     /// Total size in floats.
     len: u64,
@@ -101,26 +105,31 @@ impl PlaneLayout {
                 layout.uploaded.push((plane.clone(), info));
             }
         }
-        let mut place = |needed: bool, factor: u32| {
+        // `channels` planes of the same size one after another, described by one PlaneInfo.
+        let mut place = |needed: bool, factor: u32, channels: u64| {
             if !needed {
                 return PlaneInfo::default();
             }
             let (w, h) = reduced_size(width, height, factor);
             let info = PlaneInfo { offset: layout.len as u32, width: w, height: h, factor };
-            layout.len += info.len();
+            layout.len += info.len() * channels;
             info
         };
-        let dark = place(p.dark_channel_needed(), dark_channel_factor(width, height));
-        let clarity = place(p.clarity != 0.0, blur_plan(p.clarity_sigma).0);
-        let texture = place(p.texture != 0.0, blur_plan(p.texture_sigma).0);
-        let mask_clarity = place(p.mask_clarity_needed(), blur_plan(p.clarity_sigma).0);
-        let sharpen = place(p.sharpening_active(), blur_plan(p.sharpen_sigma).0);
-        PlaneLayout { dark, clarity, texture, mask_clarity, sharpen, ..layout }
+        let dark = place(p.dark_channel_needed(), dark_channel_factor(width, height), 1);
+        let clarity = place(p.clarity != 0.0, blur_plan(p.clarity_sigma).0, 1);
+        let texture = place(p.texture != 0.0, blur_plan(p.texture_sigma).0, 1);
+        let mask_clarity = place(p.mask_clarity_needed(), blur_plan(p.clarity_sigma).0, 1);
+        let light = p.creative.light_specs().map(|spec| spec.map_or(PlaneInfo::default(), |s| place(true, blur_plan(s.sigma).0, 3)));
+        let sharpen = place(p.sharpening_active(), blur_plan(p.sharpen_sigma).0, 1);
+        PlaneLayout { dark, clarity, texture, mask_clarity, light, sharpen, ..layout }
     }
 
-    /// The largest plane the blur passes compute (the size of their work buffers).
+    /// The size (in floats) of the blur passes' work buffers: the largest downsampled plane, or
+    /// the three planes of the largest light buffer.
     fn largest_blurred(&self) -> u64 {
-        [self.dark, self.clarity, self.texture, self.mask_clarity, self.sharpen].iter().map(PlaneInfo::len).max().unwrap_or(0)
+        let planes = [self.dark, self.clarity, self.texture, self.mask_clarity, self.sharpen].map(|p| p.len());
+        let light = self.light.as_array().map(|p| p.len() * 3);
+        planes.into_iter().chain(light).max().unwrap_or(0)
     }
 
     /// Identity of the uploaded planes and their places.
@@ -199,6 +208,19 @@ struct GpuParams {
     texture_plane: PlaneInfo,
     sharpen_plane: PlaneInfo,
     mask_clarity_plane: PlaneInfo,
+    creative_flags: [u32; 4],
+    creative_amounts: [f32; 4],
+    creative_extra: [f32; 4],
+    leak_color: [f32; 4],
+    light_dirs: [f32; 4],
+    tilt: [f32; 4],
+    duo_shadow: [f32; 4],
+    duo_highlight: [f32; 4],
+    glow_plane: PlaneInfo,
+    halation_plane: PlaneInfo,
+    soft_plane: PlaneInfo,
+    tilt_near_plane: PlaneInfo,
+    tilt_far_plane: PlaneInfo,
 }
 
 /// `MaskInfo` in masks.wgsl.
@@ -268,6 +290,8 @@ impl GpuParams {
         let bands = |v: &[f64; 8]| -> [[f32; 4]; 2] { std::array::from_fn(|half| std::array::from_fn(|i| v[half * 4 + i] as f32)) };
         let grade = |g: &GradeParams| [g.tint[0] as f32, g.tint[1] as f32, g.tint[2] as f32, g.lum as f32];
         let geo = &p.geometry;
+        let cr = &p.creative;
+        let vec3 = |v: Vec3, w: f64| [v[0] as f32, v[1] as f32, v[2] as f32, w as f32];
         let mut points = [GpuPointColor::default(); MAX_POINT_COLORS];
         let count = p.point_colors.len().min(MAX_POINT_COLORS);
         for (slot, pc) in points.iter_mut().zip(&p.point_colors) {
@@ -314,6 +338,19 @@ impl GpuParams {
             texture_plane: planes.texture,
             sharpen_plane: planes.sharpen,
             mask_clarity_plane: planes.mask_clarity,
+            creative_flags: [cr.is_active() as u32, (cr.tilt_sigma > 0.0) as u32, 0, 0],
+            creative_amounts: [cr.glow_amount as f32, cr.halation_amount as f32, cr.soft_amount as f32, cr.leak_amount as f32],
+            creative_extra: [cr.flare_amount as f32, cr.duo_amount as f32, cr.glow_threshold as f32, cr.tilt_half as f32],
+            leak_color: vec3(cr.leak_color, 0.0),
+            light_dirs: [cr.leak_dir[0] as f32, cr.leak_dir[1] as f32, cr.flare_center[0] as f32, cr.flare_center[1] as f32],
+            tilt: [cr.tilt_center[0] as f32, cr.tilt_center[1] as f32, cr.tilt_normal[0] as f32, cr.tilt_normal[1] as f32],
+            duo_shadow: vec3(cr.duo_shadow, 0.0),
+            duo_highlight: vec3(cr.duo_highlight, 0.0),
+            glow_plane: planes.light.glow,
+            halation_plane: planes.light.halation,
+            soft_plane: planes.light.soft,
+            tilt_near_plane: planes.light.tilt_near,
+            tilt_far_plane: planes.light.tilt_far,
         }
     }
 }
@@ -375,6 +412,7 @@ struct Pipelines {
     noise_reduction: wgpu::ComputePipeline,
     dark_downsample: wgpu::ComputePipeline,
     luma_downsample: wgpu::ComputePipeline,
+    light_downsample: wgpu::ComputePipeline,
     blur: wgpu::ComputePipeline,
 }
 
@@ -466,6 +504,7 @@ impl GpuRenderer {
             noise_reduction: pipeline("noise_reduction"),
             dark_downsample: pipeline("dark_downsample"),
             luma_downsample: pipeline("luma_downsample"),
+            light_downsample: pipeline("light_downsample"),
             blur: pipeline("blur"),
         };
         let max_binding = (adapter_limits.max_storage_buffer_binding_size as u64).min(adapter_limits.max_buffer_size);
@@ -623,6 +662,14 @@ impl GpuRenderer {
                     Stage::Masks => {
                         self.reduced_plane(&mut pass, &frame, &self.pipelines.luma_downsample, input, layout.mask_clarity, blur_plan(p.clarity_sigma).1);
                     }
+                    Stage::Creative => {
+                        let specs = p.creative.light_specs();
+                        for (spec, &info) in specs.as_array().into_iter().zip(layout.light.as_array()) {
+                            if let Some(spec) = spec {
+                                self.light_buffer(&mut pass, &frame, input, info, *spec);
+                            }
+                        }
+                    }
                     Stage::Final => {
                         self.reduced_plane(&mut pass, &frame, &self.pipelines.luma_downsample, input, layout.sharpen, blur_plan(p.sharpen_sigma).1);
                     }
@@ -698,20 +745,37 @@ impl GpuRenderer {
     /// Downsamples `input` with `downsample` (block luma or dark channel) and blurs the result
     /// with `sigma` (in plane pixels) into its place in the planes buffer.
     fn reduced_plane(&self, pass: &mut wgpu::ComputePass<'_>, frame: &Frame, downsample: &wgpu::ComputePipeline, input: &wgpu::Buffer, info: PlaneInfo, sigma: f64) {
+        let args = self.args_buffer(PassArgs::plane([info.factor, 0, 0, 0], 0, 0, info.width, info.height));
+        let b = [(binding::PARAMS, &frame.params), (binding::PASS_ARGS, &args), (binding::IMG_IN, input), (binding::PLANE_OUT, frame.tmp_planes[0])];
+        self.dispatch(pass, downsample, &b, (info.width, info.height));
+        self.blur_plane(pass, frame, 0, info.offset as u64, info, sigma);
+    }
+
+    /// Makes a light buffer of the creative looks from `input`: the spread part of each pixel,
+    /// block-averaged into three planes, each blurred into its place in the planes buffer.
+    fn light_buffer(&self, pass: &mut wgpu::ComputePass<'_>, frame: &Frame, input: &wgpu::Buffer, info: PlaneInfo, spec: LightSpec) {
+        let args = self.args_buffer(PassArgs::plane([info.factor, spec.spread as u32, 0, 0], 0, 0, info.width, info.height));
+        let b = [(binding::PARAMS, &frame.params), (binding::PASS_ARGS, &args), (binding::IMG_IN, input), (binding::PLANE_OUT, frame.tmp_planes[0])];
+        self.dispatch(pass, &self.pipelines.light_downsample, &b, (info.width, info.height));
+        let sigma = blur_plan(spec.sigma).1;
+        for channel in 0..3 {
+            self.blur_plane(pass, frame, channel * info.len(), info.offset as u64 + channel * info.len(), info, sigma);
+        }
+    }
+
+    /// Separable Gaussian blur of the plane at `input` (in floats) of the first work buffer into
+    /// the planes buffer at `output`; `info` gives the plane's size.
+    fn blur_plane(&self, pass: &mut wgpu::ComputePass<'_>, frame: &Frame, input: u64, output: u64, info: PlaneInfo, sigma: f64) {
         let size = (info.width, info.height);
         let [tmp_a, tmp_b] = frame.tmp_planes;
-        let args = self.args_buffer(PassArgs::plane([info.factor, 0, 0, 0], 0, 0, info.width, info.height));
-        let b = [(binding::PARAMS, &frame.params), (binding::PASS_ARGS, &args), (binding::IMG_IN, input), (binding::PLANE_OUT, tmp_a)];
-        self.dispatch(pass, downsample, &b, size);
-
         let weights = gaussian_kernel(sigma);
         let mut kernel = [[0.0f32; 4]; KERNEL_VECTORS];
         for (i, &wt) in weights.iter().enumerate() {
             kernel[i / 4][i % 4] = wt;
         }
         let radius = (weights.len() / 2) as u32;
-        let horizontal = self.args_buffer(PassArgs { kernel, ..PassArgs::plane([radius, 0, 0, 0], 0, 0, info.width, info.height) });
-        let vertical = self.args_buffer(PassArgs { kernel, ..PassArgs::plane([radius, 1, 0, 0], 0, info.offset as u64, info.width, info.height) });
+        let horizontal = self.args_buffer(PassArgs { kernel, ..PassArgs::plane([radius, 0, 0, 0], input, 0, info.width, info.height) });
+        let vertical = self.args_buffer(PassArgs { kernel, ..PassArgs::plane([radius, 1, 0, 0], 0, output, info.width, info.height) });
         let b = [(binding::PASS_ARGS, &horizontal), (binding::PLANE_IN, tmp_a), (binding::PLANE_OUT, tmp_b)];
         self.dispatch(pass, &self.pipelines.blur, &b, size);
         let b = [(binding::PASS_ARGS, &vertical), (binding::PLANE_IN, tmp_b), (binding::PLANE_OUT, frame.planes)];

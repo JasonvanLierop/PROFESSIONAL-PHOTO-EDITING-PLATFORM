@@ -14,6 +14,7 @@
 //! radius 1), so the same settings frame the same part of the photo in a downscaled preview and in
 //! the full-size export.
 
+use crate::auto::LateralCa;
 use crate::color::{invert_mat3, mul_mat3, Mat3, IDENTITY3};
 use crate::settings::{Crop, DevelopSettings, Geometry};
 
@@ -57,13 +58,13 @@ pub struct SourceSample {
 }
 
 impl GeometryParams {
-    /// `s` must be the effective (clamped) settings.
-    pub fn new(s: &DevelopSettings, src_width: u32, src_height: u32) -> Self {
+    /// `s` must be the effective (clamped) settings; `auto_ca` is the lateral CA measured from
+    /// the source (see auto.rs), applied by the amount `optics.chromaticAberration`.
+    pub fn new(s: &DevelopSettings, src_width: u32, src_height: u32, auto_ca: LateralCa) -> Self {
         let (crop_center, crop_size) = crop_rect(&s.crop, src_width as f64, src_height as f64);
         let o = &s.optics;
         let crop_angle = s.crop.angle * std::f64::consts::PI / 180.0;
-        // The automatic CA correction (optics.chromaticAberration) needs a measurement of the
-        // image that is not ported; unsupported_settings reports it.
+        let ca_amount = o.chromatic_aberration / 100.0;
         GeometryParams {
             src_width,
             src_height,
@@ -74,8 +75,9 @@ impl GeometryParams {
             crop_angle,
             inverse_homography: invert_mat3(&homography(&s.geometry)).unwrap_or(IDENTITY3),
             distortion_k: -(o.distortion / 100.0) * 0.25,
-            ca_scale_red: 1.0 + (o.ca_red_cyan / 100.0) * 0.002,
-            ca_scale_blue: 1.0 + (o.ca_blue_yellow / 100.0) * 0.002,
+            // Auto CA scaled by its amount, plus the manual fringe sliders.
+            ca_scale_red: 1.0 + auto_ca.red * ca_amount + (o.ca_red_cyan / 100.0) * 0.002,
+            ca_scale_blue: 1.0 + auto_ca.blue * ca_amount + (o.ca_blue_yellow / 100.0) * 0.002,
             lens_vignette: o.vignetting / 100.0,
             radius: 0.5 * (src_width as f64).hypot(src_height as f64),
             angle_sin_cos: crop_angle.sin_cos(),
@@ -160,7 +162,7 @@ mod tests {
     fn params(edit: impl FnOnce(&mut DevelopSettings)) -> GeometryParams {
         let mut s = DevelopSettings::default();
         edit(&mut s);
-        GeometryParams::new(&s.clamped(), 400, 300)
+        GeometryParams::new(&s.clamped(), 400, 300, LateralCa::default())
     }
 
     #[test]

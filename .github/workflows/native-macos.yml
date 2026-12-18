@@ -1,14 +1,30 @@
-# Builds and tests the native proof of concept (native/) on a real Mac (Apple Silicon runner):
+# Builds and tests the native proof of concept (native/) on a real Mac (Intel or Apple Silicon runner):
 # Rust tests, the FFI smoke test, the xcframework, the Swift package, and a Swift → Rust run.
 name: native-macos
 
-# Manual only: hosted macOS runners were not acquired for this repository (see native/PROGRESS.md).
+# Manual, plus a run when this file changes. Intel by default: GitHub's arm64 macOS runners were
+# not acquired for this repository (capacity, see native/PROGRESS.md).
 on:
+  push:
+    branches: [claude/rust-poc]
+    paths: [".github/workflows/native-macos.yml"]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner image (arm64 runners can be short on capacity)"
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26
+
+permissions:
+  contents: read
 
 jobs:
   macos:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5

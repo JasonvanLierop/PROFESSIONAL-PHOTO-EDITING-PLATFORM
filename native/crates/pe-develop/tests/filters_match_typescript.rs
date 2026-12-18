@@ -1,12 +1,14 @@
-//! The blur building blocks (blurred luma, dark channel, atmosphere, stats proxy) must match the
-//! TypeScript filters, including the reduced-resolution paths that the small golden renders do
-//! not reach.
+//! The blur building blocks (blurred luma, dark channel, atmosphere, stats proxy, the light
+//! buffers of the creative looks) must match the TypeScript filters, including the
+//! reduced-resolution paths that the small golden renders do not reach.
 
 mod common;
 
+use pe_develop::cpu::creative::light_buffer;
 use pe_develop::cpu::dehaze::{dark_channel, estimate_atmosphere, stats_proxy};
 use pe_develop::cpu::filters::{blurred_luma, ReducedPlane};
 use pe_develop::cpu::RgbImage;
+use pe_develop::creative::{LightSpec, Spread};
 
 /// Same rounding argument as for the full renders: f32 storage, f64 maths on both sides.
 const TOLERANCE: f32 = 1e-6;
@@ -60,4 +62,25 @@ fn stats_proxy_matches() {
     assert_eq!((proxy.width, proxy.height), (want.width, want.height));
     let (d, i) = common::max_diff(&rgb(&proxy).data, &want.rgb);
     assert!(d <= TOLERANCE, "proxy value {i} differs by {d}");
+}
+
+#[test]
+fn light_buffers_match() {
+    let golden = common::load();
+    let img = rgb(&golden.filter_image());
+    assert!(golden.filters.light_buffers.iter().all(|b| b.factor > 1), "covers downsampled light buffers");
+    for want in &golden.filters.light_buffers {
+        let spread = [Spread::Glow, Spread::Halation, Spread::All][want.spread as usize];
+        let got = light_buffer(&img, LightSpec { spread, sigma: want.sigma }, want.threshold);
+        for (c, channel) in got.channels.iter().enumerate() {
+            let plane = common::GoldenPlane { factor: want.factor, width: want.width, height: want.height, plane: want.rgb.iter().skip(c).step_by(3).copied().collect() };
+            assert_plane(&format!("light {spread:?} σ {} channel {c}", want.sigma), channel, &plane);
+        }
+        for &[x, y, r, g, b] in &want.samples {
+            let read = got.at(x as u32, y as u32);
+            for (got, want) in read.iter().zip([r, g, b]) {
+                assert!((got - want).abs() < 1e-12, "light {spread:?} at ({x}, {y}): {read:?} vs {:?}", [r, g, b]);
+            }
+        }
+    }
 }

@@ -5,24 +5,7 @@
 use crate::color::{decode, encode, luma, smoothstep, Vec3};
 use crate::masks::{CombineMode, ComponentKind, ComponentParams, LocalParams, MaskParams, OVERLAY_COLOR, OVERLAY_STRENGTH};
 use crate::params::RenderParams;
-
-/// `Math.hypot` as V8 computes it (scaled, Kahan-compensated sum), so distances round exactly as
-/// in the web app; `f64::hypot` can differ in the last bit.
-fn js_hypot(values: &[f64]) -> f64 {
-    let max = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-    if max == 0.0 {
-        return 0.0;
-    }
-    let (mut sum, mut compensation) = (0.0f64, 0.0f64);
-    for v in values {
-        let n = v.abs() / max;
-        let summand = n * n - compensation;
-        let preliminary = sum + summand;
-        compensation = (preliminary - sum) - summand;
-        sum = preliminary;
-    }
-    sum.sqrt() * max
-}
+use crate::js_hypot;
 
 /// Normalised colour (chroma relative to brightness) used by colour-range masks.
 fn chroma(c: Vec3) -> Vec3 {
@@ -129,13 +112,6 @@ pub fn masks_stage(rgb: Vec3, px: u32, py: u32, blur: f64, p: &RenderParams) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hypot_matches_v8() {
-        assert_eq!(js_hypot(&[3.0, 4.0]), 5.0);
-        assert_eq!(js_hypot(&[0.0, -0.0, 0.0]), 0.0);
-        assert_eq!(js_hypot(&[-2.0, 3.0, 6.0]), 7.0);
-    }
 
     #[test]
     fn combine_modes() {

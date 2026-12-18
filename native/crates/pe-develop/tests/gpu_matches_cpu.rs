@@ -53,11 +53,10 @@ fn gpu_matches_cpu_on_every_golden_case() {
     let Some(mut gpu) = renderer() else { return };
     println!("GPU: {}", gpu.adapter_name());
     let golden = common::load();
-    let image = golden.image();
-    gpu.set_source(&image).unwrap();
     for case in &golden.cases {
-        let context = case.context(&golden);
-        let params = build_render_params(&case.settings(&context), &context);
+        let common::Prepared { image, context, settings } = case.prepare(&golden);
+        gpu.set_source(&image).unwrap();
+        let params = build_render_params(&settings, &context);
         let cpu = render_cpu(&image, &params, ColorSpace::Srgb);
         let out = gpu.render(&params, ColorSpace::Srgb, true).unwrap();
         assert_eq!((out.width, out.height), (cpu.width, cpu.height), "{}: output size", case.name);
@@ -243,6 +242,67 @@ fn gpu_matches_cpu_with_masks_on_a_larger_image() {
     }
 }
 
+/// Every creative look at once, strong enough that each light buffer is blurred at reduced
+/// resolution on a large image.
+fn creative_settings() -> DevelopSettings {
+    let mut s = DevelopSettings::default();
+    let c = &mut s.creative;
+    c.glow.amount = 70.0;
+    c.glow.threshold = 40.0;
+    c.glow.size = 80.0;
+    c.halation.amount = 60.0;
+    c.halation.size = 70.0;
+    c.soft_focus.amount = 50.0;
+    c.soft_focus.size = 60.0;
+    c.light_leak.amount = 60.0;
+    c.light_leak.hue = 30.0;
+    c.light_leak.angle = 210.0;
+    c.flare.amount = 50.0;
+    c.flare.x = 30.0;
+    c.flare.y = 35.0;
+    c.duotone.amount = 40.0;
+    c.tilt_shift.amount = 100.0;
+    c.tilt_shift.angle = 15.0;
+    c.tilt_shift.width = 10.0;
+    s
+}
+
+#[test]
+fn gpu_matches_cpu_with_creative_looks_on_a_larger_image() {
+    let Some(mut gpu) = renderer() else { return };
+    let (w, h) = (1200, 800);
+    let image = detailed_image(w, h);
+    gpu.set_source(&image).unwrap();
+    let mut per_pixel = creative_settings();
+    per_pixel.creative.glow.amount = 0.0;
+    per_pixel.creative.halation.amount = 0.0;
+    per_pixel.creative.soft_focus.amount = 0.0;
+    per_pixel.creative.tilt_shift.amount = 0.0;
+    let mut everything = with_masks(blur_settings(), three_masks(60.0));
+    everything.creative = creative_settings().creative;
+    everything.crop.left = 0.06;
+    everything.crop.right = 0.95;
+    everything.crop.top = 0.05;
+    everything.crop.bottom = 0.92;
+    everything.crop.angle = 2.0;
+    let runs = [
+        ("light leak, flare, duotone", per_pixel, FLOAT_TOLERANCE),
+        ("every look", creative_settings(), FLOAT_TOLERANCE),
+        ("every look + masks + every blur pass + crop", everything, LARGE_RESAMPLED_TOLERANCE),
+    ];
+    for (name, settings, tolerance) in runs {
+        let params = build_render_params(&settings, &RenderContext::new(true, w, h));
+        let cpu = render_cpu(&image, &params, ColorSpace::Srgb);
+        let out = gpu.render(&params, ColorSpace::Srgb, true).unwrap();
+        let (de, ie) = common::max_diff(&out.encoded, &cpu.encoded);
+        let (ds, _) = common::max_diff(&out.output, &cpu.output);
+        println!("{name}: encoded max diff {de:.2e}  sRGB max diff {ds:.2e}");
+        assert!(de <= tolerance, "{name}: encoded value {ie} differs by {de} (gpu {} vs cpu {})", out.encoded[ie], cpu.encoded[ie]);
+        assert!(ds <= tolerance, "{name}: sRGB differs by {ds}");
+        assert_bytes_match(name, &out.rgba8, &cpu.output);
+    }
+}
+
 /// Median GPU time (compute incl. wait, read-back) of a few renders, after one warm-up render.
 fn median_ms(gpu: &mut GpuRenderer, settings: &DevelopSettings, w: u32, h: u32) -> f64 {
     let params = build_render_params(settings, &RenderContext::new(false, w, h));
@@ -267,7 +327,7 @@ fn renders_a_preview_sized_image() {
     let base = median_ms(&mut gpu, &DevelopSettings::default(), w, h);
     println!("  no blur pass: {base:.1} ms");
     type Edit = fn(&mut DevelopSettings);
-    let passes: [(&str, Edit); 9] = [
+    let passes: [(&str, Edit); 11] = [
         ("noise reduction (luminance 50)", |s| s.detail.noise_reduction.luminance = 50.0),
         ("noise reduction (colour 25, RAW default)", |s| s.detail.noise_reduction.color = 25.0),
         ("dehaze +50", |s| s.effects.dehaze = 50.0),
@@ -280,6 +340,8 @@ fn renders_a_preview_sized_image() {
         ("all of them", |s| *s = blur_settings()),
         ("3 masks (linear, radial, brush × colour range)", |s| *s = with_masks(DevelopSettings::default(), three_masks(0.0))),
         ("3 masks, one with local clarity", |s| *s = with_masks(DevelopSettings::default(), three_masks(60.0))),
+        ("glow 70, size 80", |s| s.creative.glow = creative_settings().creative.glow),
+        ("every creative look", |s| *s = creative_settings()),
     ];
     for (name, edit) in passes {
         let mut settings = DevelopSettings::default();

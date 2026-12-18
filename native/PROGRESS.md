@@ -8,7 +8,7 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 
 | Milestone | Meaning | State |
 |-----------|---------|-------|
-| A | Proof of concept: Rust core (decode + develop CPU/GPU) + Swift shell | Rust part done; Swift untested (no Mac yet) |
+| A | Proof of concept: Rust core (decode + develop CPU/GPU) + Swift shell | done on macOS CI (Intel runner, Metal); a run on the owner's own Mac is still to come |
 | M1 | Usable everywhere: Tauri 2 shell with the existing UI, local-only build, all 4 platforms | in progress |
 | M2 | Rust engine inside the app: RAW decode, render, export through the Rust core | todo |
 | M3 | Full develop pipeline in Rust (all panels, masks, healing) with golden tests | in progress |
@@ -26,23 +26,23 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 | T10 | Crop, straighten, Transform (homography), lens distortion, lens vignetting, manual CA in pe-develop (CPU + WGSL); every later pass runs at crop size | M3 | agent | done: 88 golden cases CPU vs TS diff 0; GPU vs CPU ≤ 2.3e-5 (f32 source positions); 1200×800 all-geometry test bytes within ±1; real CR3 GPU vs CPU ≤ 1 code value |
 | T11 | Web app bug: `profileAmount` used before clamping (`resolveEffectiveSettings`) | M3 | agent | done: fixed in TS (+ tests) and Rust; golden cases cover both ends |
 | T3 | Reuse research → [docs/REUSE.md](../docs/REUSE.md) | all | agent | done |
-| T4 | Verify the Swift app on a Mac (owner, later) or a macOS CI runner (blocked: runner not acquired) | A | owner | blocked |
+| T4 | Verify the Swift app on a Mac (owner, later) or a macOS CI runner | A | boss | CI done: native-macos on `macos-15-intel` (run 50386367047): 74 Rust tests incl. GPU vs CPU on Metal (Apple Paravirtual device), FFI smoke, xcframework, Swift package, Swift → Rust check (slider step 168 ms average on the VM). arm64 runners still not acquired (GitHub: capacity). Left: the SwiftUI window on the owner's Mac |
 | T5 | Linux CI for the Rust core (`native-linux.yml`): tests incl. GPU on llvmpipe, clippy, FFI smoke | M1 | boss | done: Actions works on Linux; only macOS runners are not acquired. Rust pinned to 1.97.0 (`native/rust-toolchain.toml`) after CI's newer clippy failed |
 | T6 | Own `libraw-sys` crate vendoring LibRaw 0.23.0-Snapshot202611 (master 81b02b2d, pinned SHA-256), hand-written bindings, no bindgen | M2 | agent | done: all fixtures decode; fixes the Sony FX30 colour matrix and edge crop; MinGW cross-build links; MSVC/iOS/Android not built yet |
 | T7 | Evaluate LightCraft craft-libs (craft-raw, craft-metadata, craft-cms; MIT/Apache, pin a commit) against our golden tests and fixtures | M2–M4 | agent | todo |
 | T8 | Export in Rust: crate `pe-export` (Lanczos-3 resize matching export/resize.ts, sRGB/P3/Adobe RGB with moxcms ICC, EXIF/XMP, JPEG/PNG/TIFF/WebP, naming, safe writes); `pe-cli export` | M2 | agent | done: golden resize ≤ 2.3e-7, 8-bit samples identical; round-trips + Pillow; 24 MP JPEG 1.2–1.8 s. Not ported: watermarks, transparency. Licence page must credit the IJG (jpeg-encoder) |
 | T12 | M2: Rust engine inside the Tauri app: commands `open_photo` (bytes, not paths), `preview_pixels`, `render_preview`, `engine_info`; ACL grants only these to the main window; `src/lib/nativeEngine.ts` used for RAW decode in Develop/export/Auto Tone | M2 | agent | done: smoke test decodes + renders a CR2 through IPC in the real app; half-size decode 0.9–1.1 s vs 1.0–1.2 s WASM; full-size decode slower (5.5 s vs 3.3 s: 127 MB over IPC) until export moves to Rust (T8); Android falls back to WASM (no raw IPC bodies) |
-| T13 | CI for all platforms on free GitHub runners: app-linux, native-windows + app-windows, app-android, app-apple (manual) | M1 | agent | done: Linux, Windows (installer + native tests, GPU tests on DX12 WARP, max diff ≤ 1e-6) and Android APK all green. Windows found a real bug: FXC could not compile `band_weights` (indexed write in a loop); rewritten loop-free |
+| T13 | CI for all platforms on free GitHub runners: app-linux, native-windows + app-windows, app-android, app-apple (manual) | M1 | agent | done: Linux, Windows (installer + native tests, GPU tests on DX12 WARP, max diff ≤ 1e-6) and Android APK all green. Windows found a real bug: FXC could not compile `band_weights` (indexed write in a loop); rewritten loop-free. `shaders-fxc` compiles every WGSL entry point with FXC on each shader change (few minutes) |
 | T19 | `next build` read the Rust build folders (12.6 GB, killed): Tailwind v4's Turbopack loader registered whole top-level folders; fixed with `source("..")`, plus tsconfig/eslint/vitest excludes (GitHub #13) | M1 | agent | done: 12.6 GB → 1.1 GB (0.8 GB measured in the main checkout) |
 | T20 | Native engine on Android: Tauri cannot pass raw request bodies there; use a Channel/chunked transfer or a custom URI scheme, so Android also decodes with LibRaw 0.23 | M2 | agent | todo |
-| T21 | Robustness: decode limits for untrusted files (image crate `Limits`, LibRaw memory caps), fuzz pe-raw open with cargo-fuzz; native LibRaw no longer has the WASM sandbox | G13 | agent | todo |
+| T21 | Robustness: decode limits for untrusted files (image crate `Limits`, LibRaw memory caps), fuzz pe-raw open with cargo-fuzz; native LibRaw no longer has the WASM sandbox | G13 | agent | in progress |
 | T22 | Use `render_preview` for Develop in the app once pe-develop covers masks (T23); then Develop runs fully on the Rust GPU engine | M3 | agent | todo |
-| T23 | Masks / local adjustments in pe-develop: linear, radial, brush, colour + luminance range, AI selections (planes by target as input), add/subtract/intersect, invert, opacity, all 10 local sliders, overlay | M3 | agent | done: 108 golden cases CPU vs TS diff 0; GPU vs CPU ≤ 1.3e-5; real CR3 with 4 masks ≤ 1 code value; `unsupported_settings` now takes the AI planes |
-| T27 | Wire pe-export into the Tauri app (export command; keeps full-size pixels in Rust, fixes the slow 127 MB IPC transfer from T12) and add the IJG credit to the licence page | M2 | agent | todo |
+| T23 | Masks / local adjustments in pe-develop: linear, radial, brush, colour + luminance range, AI selections (planes by target as input), add/subtract/intersect, invert, opacity, all 10 local sliders, overlay | M3 | agent | done: 108 golden cases CPU vs TS diff 0; GPU vs CPU ≤ 1.3e-5; real CR3 with 4 masks ≤ 1 code value; `unsupported_settings` now takes the AI planes. Windows FXC failed on `switch` inside the mask loops (#23): rewritten as if/else, green on DX12 WARP |
+| T27 | Wire pe-export into the Tauri app (export command; keeps full-size pixels in Rust, fixes the slow 127 MB IPC transfer from T12) and add the IJG credit to the licence page | M2 | agent | built (RAW export via Rust ~35 % faster, About dialog with IJG/LibRaw credits); merging with T24/T25: export must measure Auto WB/CA too |
 | W1 | GitHub PR #21 (fork, memory fixes #1–#5) reviewed and tested; waiting for the owner's OK to merge into claude/photo-editing-platform | web | boss | waiting for owner |
 | W2 | GitHub #22: dropped folders open files one at a time (slow big imports, flaky 30 s test) | web | boss | todo (asked owner where to deliver) |
-| T24 | Creative effects in pe-develop: glow, halation, soft focus, light leak, flare, duotone, tilt-shift | M3 | agent | todo |
-| T25 | Auto white balance and auto CA (`measureLateralCa`) in Rust | M3 | agent | todo |
+| T24 | Creative effects in pe-develop: glow, halation, soft focus, light leak, flare, duotone, tilt-shift | M3 | agent | done: 24 new golden cases (132 total) CPU vs TS diff 0 incl. light buffers; GPU vs CPU ≤ 4.7e-6 (≤ 9.4e-5 resampled 1200×800 with masks + crop); new entry point `light_downsample`, FXC-safe (no switch) |
+| T25 | Auto white balance and auto CA (`measureLateralCa`) in Rust | M3 | agent | done: measured once per source (`AutoAnalysis`), exact match with TS; planted CA found within one search step; serde_json `float_roundtrip` fixes a 1-ulp settings parse |
 | T26 | Retouch (heal/clone) and background (subject keep/replace/blur) in Rust | M3/M5 | agent | todo |
 | T17 | Expose the new develop settings (detail, effects, colour, grading, …) through pe-ffi `Adjustments`, or better: accept the DevelopSettings JSON like pe-cli | M2 | agent | todo |
 | T18 | Faster GPU blurs: workgroup shared memory, separable passes, half-precision intermediates; target < 16 ms per 2560 px frame on a real GPU | G2 | agent | todo |
@@ -114,7 +114,16 @@ One entry per finished task: what went well, what not, what changes.
   base branch under the same conditions before calling a failure the PR's.
 
 - **T23 (masks).** Exact TS order and number handling (incl. V8's `Math.hypot`) gave diff 0 at the
-  first try again. CI round 1ac7274 was green on all five workflows (Linux, Windows ×2, Android).
+  first try again. But the merge broke native-windows: FXC rejects a `switch` inside a loop (#23),
+  and Linux (naga/Vulkan) cannot see that. Fix: if/else, plus a `shaders-fxc` workflow that
+  compiles every entry point with FXC in a few minutes. Rule for WGSL here: no `switch` and no
+  indexed writes inside loops; wait for native-windows before calling a shader task done.
+- **T24 + T25 (creative, auto).** Demanding exact equality for the auto measurements caught a
+  1-ulp serde float parse that a tolerance would have hidden. Integration catch by the boss:
+  T25 made Auto WB "supported", so T27's Rust export would have skipped it silently; any
+  feature that becomes supported must be checked in every path that relies on that list.
+- **macOS CI.** "Not acquired" was arm64 capacity, not billing: the Intel image ran at once.
+  Try another runner image before calling a platform blocked.
 
 ## Phase A details
 
@@ -135,7 +144,7 @@ wgpu/WGSL on the GPU), and show it in a SwiftUI window on a Mac with sliders, fa
 | 6 | pe-cli: render/bench a RAW or JPEG to PNG, timings | done | `pe-cli render/bench`; GPU vs CPU PNG: max 1 code value apart on 0.005 % of pixels |
 | 7 | pe-ffi: UniFFI API (`Editor.open/render`), Swift bindings generated | done | `scripts/ffi_smoke.sh`: same scaffolding exercised through generated Python bindings (open, errors, 5 renders) |
 | 8 | apple/: SwiftUI app (Swift package, `PhotoPoc`), Swift CLI check (`PhotoPocCheck`), `build.sh` (xcframework) | written, not yet compiled | needs a Mac: see CI (task 9) |
-| 9 | CI on a macOS runner (`.github/workflows/native-macos.yml`): cargo test, FFI smoke, bench, xcframework, swift build, PhotoPocCheck | blocked | run 49867876121, 2 attempts: both cancelled with "job was not acquired by Runner of type hosted"; no code ran. Likely the account's Actions limits for macOS on a private repo (spending limit / minutes), possibly capacity. Owner: check GitHub Settings → Billing → Actions, then re-run, or test on a Mac (below) |
+| 9 | CI on a macOS runner (`.github/workflows/native-macos.yml`): cargo test, FFI smoke, bench, xcframework, swift build, PhotoPocCheck | done on Intel | native-macos run 50386367047 on `macos-15-intel`: all steps green, GPU tests on Metal. arm64 (`macos-15`) runs 49867876121 and 50383659028 were never acquired (GitHub: arm64 capacity); dispatch with input `runner` |
 | 10 | Run on a real Mac, measure (owner) | todo | |
 
 ## Supported settings (so far)
