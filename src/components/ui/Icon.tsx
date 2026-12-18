@@ -54,6 +54,7 @@ const PATHS = {
   wand: "M15 4V2M15 10V8M11 6h2M17 6h2M4 20 14 10M16.5 3.5l1 1",
   cloud: "M7 18a4 4 0 0 1-.6-8A6 6 0 0 1 18 9a4.5 4.5 0 0 1-.5 9z",
   camera: "M4 7h3l2-3h6l2 3h3v12H4zM12 10a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+  document: "M6 3h9l4 4v14H6zM14 3v5h5M9 12h6M9 16h6",
 } as const;
 
 export type IconName = keyof typeof PATHS;

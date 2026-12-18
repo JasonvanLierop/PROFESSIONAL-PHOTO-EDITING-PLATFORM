@@ -10,6 +10,7 @@ import { useWorkflows } from "@/state/workflowStore";
 import { WorkspaceDialog } from "../workspace/WorkspaceDialog";
 import { CloudButton } from "../cloud/CloudButton";
 import { Button, IconButton } from "../ui/Button";
+import { AboutButton } from "./AboutButton";
 import { exportSelection } from "./photoActions";
 
 /** Application bar: module switch, import, undo/redo and panel toggles. */
@@ -98,6 +99,7 @@ export function TopBar({ onImport, onHelp }: { onImport(): void; onHelp(): void 
           )}
         </select>
         <CloudButton />
+        <AboutButton />
         <IconButton icon="settings" label="Customize workspace" onClick={() => setCustomizing(true)} />
         <IconButton icon="info" label="Keyboard shortcuts (?)" onClick={onHelp} />
         <IconButton icon="panelLeft" label="Left panel" active={leftOpen && !leftEmpty} disabled={leftEmpty} onClick={() => togglePanel("left")} />
