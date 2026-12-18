@@ -30,21 +30,24 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 | T5 | Linux CI for the Rust core (`native-linux.yml`): tests incl. GPU on llvmpipe, clippy, FFI smoke | M1 | boss | done: Actions works on Linux; only macOS runners are not acquired. Rust pinned to 1.97.0 (`native/rust-toolchain.toml`) after CI's newer clippy failed |
 | T6 | Own `libraw-sys` crate vendoring LibRaw 0.23.0-Snapshot202611 (master 81b02b2d, pinned SHA-256), hand-written bindings, no bindgen | M2 | agent | done: all fixtures decode; fixes the Sony FX30 colour matrix and edge crop; MinGW cross-build links; MSVC/iOS/Android not built yet |
 | T7 | Evaluate LightCraft craft-libs (craft-raw, craft-metadata, craft-cms; MIT/Apache, pin a commit) against our golden tests and fixtures | M2–M4 | agent | todo |
-| T8 | Export in Rust: encoders (image/png/tiff, jpeg-encoder, image-webp), ICC via moxcms, resize via fast_image_resize (golden test vs export/resize.ts) | M2 | agent | in progress |
+| T8 | Export in Rust: crate `pe-export` (Lanczos-3 resize matching export/resize.ts, sRGB/P3/Adobe RGB with moxcms ICC, EXIF/XMP, JPEG/PNG/TIFF/WebP, naming, safe writes); `pe-cli export` | M2 | agent | done: golden resize ≤ 2.3e-7, 8-bit samples identical; round-trips + Pillow; 24 MP JPEG 1.2–1.8 s. Not ported: watermarks, transparency. Licence page must credit the IJG (jpeg-encoder) |
 | T12 | M2: Rust engine inside the Tauri app: commands `open_photo` (bytes, not paths), `preview_pixels`, `render_preview`, `engine_info`; ACL grants only these to the main window; `src/lib/nativeEngine.ts` used for RAW decode in Develop/export/Auto Tone | M2 | agent | done: smoke test decodes + renders a CR2 through IPC in the real app; half-size decode 0.9–1.1 s vs 1.0–1.2 s WASM; full-size decode slower (5.5 s vs 3.3 s: 127 MB over IPC) until export moves to Rust (T8); Android falls back to WASM (no raw IPC bodies) |
 | T13 | CI for all platforms on free GitHub runners: app-linux, native-windows + app-windows, app-android, app-apple (manual) | M1 | agent | done: Linux, Windows (installer + native tests, GPU tests on DX12 WARP, max diff ≤ 1e-6) and Android APK all green. Windows found a real bug: FXC could not compile `band_weights` (indexed write in a loop); rewritten loop-free |
-| T19 | `next build` runs out of memory (11 GB) when `native/target`, `src-tauri/target` or `.claude/worktrees` are inside the tree: exclude them in next.config.ts / tsconfig / tracing; combine with T14 (drop cloud libs from the local bundle) | M1 | agent | in progress |
+| T19 | `next build` read the Rust build folders (12.6 GB, killed): Tailwind v4's Turbopack loader registered whole top-level folders; fixed with `source("..")`, plus tsconfig/eslint/vitest excludes (GitHub #13) | M1 | agent | done: 12.6 GB → 1.1 GB (0.8 GB measured in the main checkout) |
 | T20 | Native engine on Android: Tauri cannot pass raw request bodies there; use a Channel/chunked transfer or a custom URI scheme, so Android also decodes with LibRaw 0.23 | M2 | agent | todo |
 | T21 | Robustness: decode limits for untrusted files (image crate `Limits`, LibRaw memory caps), fuzz pe-raw open with cargo-fuzz; native LibRaw no longer has the WASM sandbox | G13 | agent | todo |
 | T22 | Use `render_preview` for Develop in the app once pe-develop covers masks (T23); then Develop runs fully on the Rust GPU engine | M3 | agent | todo |
-| T23 | Masks / local adjustments in pe-develop: linear + radial gradients, brush, range masks (luminance/colour), mask combinations; AI masks enter as rasters from the UI until M5 | M3 | agent | in progress |
+| T23 | Masks / local adjustments in pe-develop: linear + radial gradients, brush, range masks (luminance/colour), mask combinations; AI masks enter as rasters from the UI until M5 | M3 | agent | in progress (resumed after spend limit) |
+| T27 | Wire pe-export into the Tauri app (export command; keeps full-size pixels in Rust, fixes the slow 127 MB IPC transfer from T12) and add the IJG credit to the licence page | M2 | agent | todo |
+| W1 | GitHub PR #21 (fork, memory fixes #1–#5) reviewed and tested; waiting for the owner's OK to merge into claude/photo-editing-platform | web | boss | waiting for owner |
+| W2 | GitHub #22: dropped folders open files one at a time (slow big imports, flaky 30 s test) | web | boss | todo (asked owner where to deliver) |
 | T24 | Creative effects in pe-develop: glow, halation, soft focus, light leak, flare, duotone, tilt-shift | M3 | agent | todo |
 | T25 | Auto white balance and auto CA (`measureLateralCa`) in Rust | M3 | agent | todo |
 | T26 | Retouch (heal/clone) and background (subject keep/replace/blur) in Rust | M3/M5 | agent | todo |
 | T17 | Expose the new develop settings (detail, effects, colour, grading, …) through pe-ffi `Adjustments`, or better: accept the DevelopSettings JSON like pe-cli | M2 | agent | todo |
 | T18 | Faster GPU blurs: workgroup shared memory, separable passes, half-precision intermediates; target < 16 ms per 2560 px frame on a real GPU | G2 | agent | todo |
 | T16 | After the first app-apple run, commit the generated `src-tauri/gen/apple`; drop the unneeded Android `INTERNET` permission if the local app works without it | M1 | boss | todo |
-| T14 | Drop the unreachable cloud libraries (Supabase, Anthropic) from the local bundle | M1 | agent | in progress (with T19) |
+| T14 | Cloud libraries (Supabase, Anthropic) out of the local bundle; CI guard in app-linux | M1 | agent | done: local JS −31 % (2.26 → 1.56 MB); web build unchanged |
 | T15 | zlib in libraw-sys (deflate/HDR-merge DNGs) | M2 | agent | todo |
 
 ## Reflection log
@@ -100,6 +103,15 @@ One entry per finished task: what went well, what not, what changes.
   positions limit GPU precision to ~size × 6e-8 px; an identity fast path keeps non-geometry
   renders exact. Combining two tasks that both regenerate golden data in one agent avoided a
   merge conflict on develop.json: keep doing that.
+
+- **Spend limit (2026-12-17).** Three agents stopped mid-task on the org's monthly limit and
+  resumed cleanly from their worktrees with SendMessage: worktree isolation made this free.
+- **T8 (export) + T19/T14 (lean build).** Reading library internals (fast_image_resize edge taps,
+  Tailwind's Turbopack loader via strace) found exact causes instead of config guessing. Measure
+  after every change: an early `throw` does not drop a dynamic import from the bundle.
+- **PR #21 review.** First check run on a loaded machine (load 14) without RAW fixtures gave 4
+  "failures" that all passed on a re-run with fixtures and one worker. Always compare against the
+  base branch under the same conditions before calling a failure the PR's.
 
 ## Phase A details
 
