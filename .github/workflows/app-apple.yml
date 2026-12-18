@@ -85,9 +85,7 @@ jobs:
 
       - uses: ./.github/actions/setup-rust
         with:
-          # x86_64-apple-ios too: `tauri ios init` leaves out the architectures whose Rust target is
-          # missing, and an Intel runner's simulator is x86_64.
-          targets: aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+          targets: aarch64-apple-ios aarch64-apple-ios-sim
 
       - uses: actions/setup-node@v5
         with:
@@ -132,14 +130,14 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # The simulator runs the runner's own architecture: arm64 on Apple Silicon, x86_64 on Intel.
-      - name: Build for the iOS simulator (tauri ios build)
-        run: |
-          if [[ "$(uname -m)" == "arm64" ]]; then target=aarch64-sim; else target=x86_64; fi
-          npm run tauri -- ios build --target "$target" --no-sign
-
       - name: Build for iPhone and iPad, unsigned .ipa (tauri ios build --no-sign)
         run: npm run tauri -- ios build --target aarch64 --no-sign
+
+      # `tauri ios build` archives with the device SDK, where only arm64 is valid, so an Intel
+      # runner (x86_64 simulator) cannot build the simulator app this way.
+      - name: Build for the iOS simulator (tauri ios build --target aarch64-sim)
+        if: runner.arch == 'ARM64'
+        run: npm run tauri -- ios build --target aarch64-sim --no-sign
 
       - name: Zip the simulator .app
         working-directory: src-tauri/gen/apple/build
