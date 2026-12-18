@@ -45,8 +45,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Runs `work` on the session of the calling window, off the main thread.
 async fn with_session<T: Send + 'static>(engines: &Engines, webview: &Webview, work: impl FnOnce(&mut Session) -> Result<T, String> + Send + 'static) -> Result<T, String> {
-    let session = engines.session(webview.label());
-    tauri::async_runtime::spawn_blocking(move || work(&mut lock(&session))).await.map_err(|e| e.to_string())?
+    run_blocking(engines.session(webview.label()), work).await
+}
+
+/// Runs `work` on Tauri's blocking thread pool. A panic in the engine (pe-raw already turns
+/// decoder panics into errors) fails only this call: the pool catches it, and `lock` lets the
+/// next call use the session again.
+async fn run_blocking<T: Send + 'static>(session: Arc<Mutex<Session>>, work: impl FnOnce(&mut Session) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || work(&mut lock(&session))).await.map_err(|e| format!("the photo engine failed: {e}"))?
 }
 
 /// The photo kind and preview size from `open_photo`'s headers.
@@ -121,6 +127,16 @@ mod tests {
         for bad in [vec![], vec![(KIND_HEADER, "pdf")], vec![(KIND_HEADER, "raw"), (MAX_SIZE_HEADER, "-1")], vec![(KIND_HEADER, "raw"), (MAX_SIZE_HEADER, "1e9")]] {
             assert!(parse_open_headers(&headers(&bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_panic_in_the_engine_is_an_error_and_the_session_survives() {
+        let session = Arc::new(Mutex::new(Session::default()));
+        let crashed = tauri::async_runtime::block_on(run_blocking(session.clone(), |_| -> Result<(), String> { panic!("decoder bug") }));
+        let error = crashed.unwrap_err();
+        assert!(error.starts_with("the photo engine failed") && error.contains("decoder bug"), "{error}");
+        let next = tauri::async_runtime::block_on(run_blocking(session, |session| session.preview_pixels()));
+        assert_eq!(next.unwrap_err(), "no photo is open");
     }
 
     #[test]

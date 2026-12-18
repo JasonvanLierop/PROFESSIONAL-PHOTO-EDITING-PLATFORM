@@ -1,6 +1,8 @@
 """Smoke test of the UniFFI interface (the same scaffolding the Swift app calls), via the
 generated Python bindings. Run by scripts/ffi_smoke.sh; needs `npm run fixtures` for the RAW."""
+import os
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, sys.argv[1])
@@ -28,6 +30,20 @@ try:
     raise SystemExit("opening a missing file must fail")
 except pe_ffi.EditorError.Open as e:
     print("missing file: EditorError.Open (expected):", e)
+
+# Hostile files are ordinary errors: garbage, and the RAW cut off after its header.
+with open(raw, "rb") as f:
+    header = f.read(64 * 1024)
+with tempfile.TemporaryDirectory() as tmp:
+    for name, content in [("garbage.cr2", b"II*\x00" + bytes(range(256)) * 8), ("truncated" + os.path.splitext(raw)[1], header)]:
+        path = os.path.join(tmp, name)
+        with open(path, "wb") as f:
+            f.write(content)
+        try:
+            editor.open(path, 1024)
+            raise SystemExit(f"opening {name} must fail")
+        except pe_ffi.EditorError.Open as e:
+            print(f"{name}: EditorError.Open (expected):", e)
 
 summary = editor.open(raw, 1600)
 print(summary)
