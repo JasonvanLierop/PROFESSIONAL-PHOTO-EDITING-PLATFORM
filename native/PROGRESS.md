@@ -35,12 +35,12 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 | T13 | CI for all platforms on free GitHub runners: app-linux, native-windows + app-windows, app-android, app-apple (manual) | M1 | agent | done: Linux, Windows (installer + native tests, GPU tests on DX12 WARP, max diff ≤ 1e-6) and Android APK all green. Windows found a real bug: FXC could not compile `band_weights` (indexed write in a loop); rewritten loop-free. `shaders-fxc` compiles every WGSL entry point with FXC on each shader change (few minutes) |
 | T19 | `next build` read the Rust build folders (12.6 GB, killed): Tailwind v4's Turbopack loader registered whole top-level folders; fixed with `source("..")`, plus tsconfig/eslint/vitest excludes (GitHub #13) | M1 | agent | done: 12.6 GB → 1.1 GB (0.8 GB measured in the main checkout) |
 | T20 | Native engine on Android: Tauri cannot pass raw request bodies there; use a Channel/chunked transfer or a custom URI scheme, so Android also decodes with LibRaw 0.23 | M2 | agent | todo |
-| T21 | Robustness: decode limits for untrusted files (image crate `Limits`, LibRaw memory caps), fuzz pe-raw open with cargo-fuzz; native LibRaw no longer has the WASM sandbox | G13 | agent | in progress |
+| T21 | Robustness: decode limits for untrusted files (image crate `Limits`, LibRaw memory caps), fuzz pe-raw open with cargo-fuzz; native LibRaw no longer has the WASM sandbox | G13 | agent | done: `Limits` (2 GiB files, 268 MP, RAW ≤ 64 px per byte so cut-off files are "damaged" instead of zero-filled), C++ exceptions stopped in the shim, panic-safe FFI lock and IPC; cargo-fuzz targets with ASan-instrumented LibRaw: ~2.4 M runs, 0 crashes. Found 4 bugs + 1 slowdown, all fixed. Upstream notes in libraw-sys/README.md |
 | T22 | Use `render_preview` for Develop in the app once pe-develop covers masks (T23); then Develop runs fully on the Rust GPU engine | M3 | agent | todo |
 | T23 | Masks / local adjustments in pe-develop: linear, radial, brush, colour + luminance range, AI selections (planes by target as input), add/subtract/intersect, invert, opacity, all 10 local sliders, overlay | M3 | agent | done: 108 golden cases CPU vs TS diff 0; GPU vs CPU ≤ 1.3e-5; real CR3 with 4 masks ≤ 1 code value; `unsupported_settings` now takes the AI planes. Windows FXC failed on `switch` inside the mask loops (#23): rewritten as if/else, green on DX12 WARP |
-| T27 | Wire pe-export into the Tauri app (export command; keeps full-size pixels in Rust, fixes the slow 127 MB IPC transfer from T12) and add the IJG credit to the licence page | M2 | agent | built (RAW export via Rust ~35 % faster, About dialog with IJG/LibRaw credits); merging with T24/T25: export must measure Auto WB/CA too |
+| T27 | Wire pe-export into the Tauri app (export command; keeps full-size pixels in Rust, fixes the slow 127 MB IPC transfer from T12) and add the IJG credit to the licence page | M2 | agent | done: RAW exports in the app go through Rust (full size 15.6 s vs 31.6 s via the browser, no 127 MB IPC); `prepare_export` sends only watermark, AI masks, retouch and background to the browser; Auto WB/CA measured before downscaling; About dialog with IJG/LibRaw credits |
 | W1 | GitHub PR #21 (fork, memory fixes #1–#5) reviewed and tested; waiting for the owner's OK to merge into claude/photo-editing-platform | web | boss | waiting for owner |
-| W2 | GitHub #22: dropped folders open files one at a time (slow big imports, flaky 30 s test) | web | boss | todo (asked owner where to deliver) |
+| W2 | GitHub #22: dropped folders open files one at a time (slow big imports, flaky 30 s test) | web | agent | in progress (on claude/rust-poc, like #24) |
 | T24 | Creative effects in pe-develop: glow, halation, soft focus, light leak, flare, duotone, tilt-shift | M3 | agent | done: 24 new golden cases (132 total) CPU vs TS diff 0 incl. light buffers; GPU vs CPU ≤ 4.7e-6 (≤ 9.4e-5 resampled 1200×800 with masks + crop); new entry point `light_downsample`, FXC-safe (no switch) |
 | T25 | Auto white balance and auto CA (`measureLateralCa`) in Rust | M3 | agent | done: measured once per source (`AutoAnalysis`), exact match with TS; planted CA found within one search step; serde_json `float_roundtrip` fixes a 1-ulp settings parse |
 | T26 | Retouch (heal/clone) and background (subject keep/replace/blur) in Rust | M3/M5 | agent | todo |
@@ -49,6 +49,9 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 | T16 | After the first app-apple run, commit the generated `src-tauri/gen/apple`; drop the unneeded Android `INTERNET` permission if the local app works without it | M1 | boss | todo |
 | T14 | Cloud libraries (Supabase, Anthropic) out of the local bundle; CI guard in app-linux | M1 | agent | done: local JS −31 % (2.26 → 1.56 MB); web build unchanged |
 | T15 | zlib in libraw-sys (deflate/HDR-merge DNGs) | M2 | agent | todo |
+| T28 | Tiled GPU render in pe-develop for sources above the device's buffer limit (full-size export and 100 % zoom on the GPU everywhere; T27 found llvmpipe falls back to a 16 s CPU render) | M2 | agent | in progress |
+| T29 | JPEG/WebP parity in pe-export: Rust JPEGs are ~40 % bigger than the browser's (4:4:4 at q ≥ 90) | M2 | agent | in progress |
+| T30 | iOS build on the Intel runner (simulator arch), then commit `src-tauri/gen/apple` (T16) | M1 | boss | in progress |
 
 ## Reflection log
 
@@ -124,6 +127,12 @@ One entry per finished task: what went well, what not, what changes.
   feature that becomes supported must be checked in every path that relies on that list.
 - **macOS CI.** "Not acquired" was arm64 capacity, not billing: the Intel image ran at once.
   Try another runner image before calling a platform blocked.
+- **T21 (fuzzing).** "1 M runs, 0 crashes" meant little until per-function coverage showed
+  libFuzzer cutting inputs to 1 MiB; check coverage of the code you mean to test, not run counts.
+- **T27 (export in the app).** The win came mostly from not moving 127 MB over IPC: the render
+  itself stayed on the CPU (llvmpipe's buffer limit), hence T28.
+- **Disk.** Four worktrees with build caches filled the 252 GB disk to 97 %. Remove a worktree
+  as soon as its branch is merged.
 
 ## Phase A details
 
