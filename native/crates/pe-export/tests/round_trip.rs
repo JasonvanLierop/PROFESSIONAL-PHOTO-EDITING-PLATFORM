@@ -167,6 +167,32 @@ fn jpeg_is_encoded_like_the_browser() {
     assert!(luma_table(&encode(100.0)).iter().all(|&q| q == 1));
 }
 
+/// Chunk names of a WebP file, in order; checks that the RIFF sizes add up.
+fn webp_chunks(bytes: &[u8]) -> Vec<String> {
+    let le32 = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    assert!(bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" && le32(4) == bytes.len() - 8);
+    let mut chunks = Vec::new();
+    let mut at = 12;
+    while at < bytes.len() {
+        chunks.push(String::from_utf8_lossy(&bytes[at..at + 4]).into_owned());
+        at += 8 + le32(at + 4).next_multiple_of(2);
+    }
+    assert_eq!(at, bytes.len(), "chunks fill the file");
+    chunks
+}
+
+#[test]
+fn webp_is_encoded_like_the_browser() {
+    let image = rendered(64, 40);
+    let encode = |quality| export_image(image.clone(), &ExportSettings { quality, ..settings(ExportFormat::Webp) }, &metadata()).unwrap().bytes;
+    // Lossy (VP8) below quality 100 and lossless (VP8L) at 100, as browsers call libwebp.
+    assert_eq!(webp_chunks(&encode(90.0)), ["VP8X", "ICCP", "VP8 ", "EXIF", "XMP "]);
+    let lossless = encode(100.0);
+    assert_eq!(webp_chunks(&lossless), ["VP8X", "ICCP", "VP8L", "EXIF", "XMP "]);
+    let png = export_image(image, &settings(ExportFormat::Png), &metadata()).unwrap().bytes;
+    assert_eq!(image::load_from_memory(&lossless).unwrap().to_rgb8(), image::load_from_memory(&png).unwrap().to_rgb8(), "quality 100 is lossless");
+}
+
 #[test]
 fn metadata_modes() {
     for format in FORMATS {

@@ -27,11 +27,13 @@
 | libraw-sys (`native/crates/libraw-sys`) | Ours (project licence); contains no LibRaw code beyond calls to its API | Builds LibRaw with `cc`, minimal hand-written bindings |
 | wgpu, bytemuck, pollster, serde, serde_json, image | MIT or Apache-2.0 | GPU renderer, data, image decoding |
 | UniFFI | MPL-2.0 (file-level copyleft: unmodified use is fine) | Swift/Kotlin bindings |
-| fast_image_resize 6.2, png 0.18, image-webp 0.2 | MIT or Apache-2.0 (crates.io, checked 2026-12) | Export (`pe-export`): Lanczos resize, PNG and WebP encoding |
+| fast_image_resize 6.2, png 0.18 | MIT or Apache-2.0 (crates.io, checked 2026-12) | Export (`pe-export`): Lanczos resize, PNG encoding |
+| libwebp 1.6.0 (vendored in the `libwebp-sys` 0.14 crate, compiled into the binary) | libwebp: BSD-3-Clause plus the WebM Project's patent grant (its `COPYING` and `PATENTS`); `libwebp-sys`: MIT. Binaries must reproduce libwebp's copyright notice and licence in their documentation (the app's licence page) | Export: WebP encoding, the encoder the browsers use |
 | tiff 0.11 | MIT | Export: TIFF encoding, EXIF blocks |
 | jpeg-encoder 0.7 | (MIT or Apache-2.0) and IJG for the parts derived from libjpeg (its `LICENSE-IJG`): the app's licence page must say "this software is based in part on the work of the Independent JPEG Group" | Export: JPEG encoding |
 | moxcms 0.9 | BSD-3-Clause or Apache-2.0 | Export: ICC profiles (sRGB, Display P3, Adobe RGB compatible) |
 | kamadak-exif 0.6 (with mutate_once 0.1) | BSD-2-Clause | Tests only: reading back exported EXIF |
+| image-webp 0.2 (through `image`) | MIT or Apache-2.0 | Tests only: decoding exported WebP |
 
 ### Reuse rules (see [REUSE.md](REUSE.md))
 

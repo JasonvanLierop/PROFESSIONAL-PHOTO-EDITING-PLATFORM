@@ -1,5 +1,7 @@
-//! File encoders: JPEG (jpeg-encoder), WebP (image-webp), PNG (png) and TIFF (tiff), each with
+//! File encoders: JPEG (jpeg-encoder), WebP (libwebp), PNG (png) and TIFF (tiff), each with
 //! the ICC profile, EXIF and XMP embedded the way the web app's `containers.ts` does.
+
+mod webp;
 
 use std::io::Cursor;
 
@@ -27,7 +29,7 @@ fn encode_error(format: &str, e: impl std::fmt::Display) -> ExportError {
 pub(crate) fn encode(samples: &Samples, width: u32, height: u32, format: ExportFormat, quality: u8, meta: &Embedded) -> Result<Vec<u8>, ExportError> {
     match (format, samples) {
         (ExportFormat::Jpeg, Samples::U8(s)) => jpeg(s, width, height, quality, meta),
-        (ExportFormat::Webp, Samples::U8(s)) => webp(s, width, height, quality, meta),
+        (ExportFormat::Webp, Samples::U8(s)) => webp::encode(s, width, height, quality, meta),
         (ExportFormat::Png, _) => png(samples, width, height, meta),
         (ExportFormat::Tiff, _) => tiff(samples, width, height, meta),
         (_, Samples::U16(_)) => Err(ExportError::InvalidInput(format!("{format:?} is always 8-bit"))),
@@ -56,24 +58,6 @@ fn jpeg(samples: &[u8], width: u32, height: u32, quality: u8, meta: &Embedded) -
     }
     encoder.add_icc_profile(meta.icc).map_err(err)?;
     encoder.encode(samples, w, h, jpeg_encoder::ColorType::Rgb).map_err(err)?;
-    Ok(out)
-}
-
-fn webp(samples: &[u8], width: u32, height: u32, quality: u8, meta: &Embedded) -> Result<Vec<u8>, ExportError> {
-    let mut out = Vec::new();
-    let mut encoder = image_webp::WebPEncoder::new(&mut out);
-    let mut params = image_webp::EncoderParams::default();
-    params.use_lossy = true;
-    params.lossy_quality = quality;
-    encoder.set_params(params);
-    encoder.set_icc_profile(meta.icc.to_vec());
-    if let Some(exif) = &meta.exif {
-        encoder.set_exif_metadata(exif_block(exif)?);
-    }
-    if let Some(xmp) = &meta.xmp {
-        encoder.set_xmp_metadata(xmp.as_bytes().to_vec());
-    }
-    encoder.encode(samples, width, height, image_webp::ColorType::Rgb8).map_err(|e| encode_error("WebP", e))?;
     Ok(out)
 }
 
