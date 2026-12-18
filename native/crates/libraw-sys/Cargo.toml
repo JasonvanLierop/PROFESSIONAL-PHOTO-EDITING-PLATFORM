@@ -9,5 +9,10 @@ publish.workspace = true
 links = "raw"
 build = "build.rs"
 
+[dependencies]
+# zlib for deflate-compressed DNGs: built from source (`static`), except on Android, where
+# libz-sys links the system's libz (part of the NDK and of every Android release).
+libz-sys = { version = "1.1", default-features = false, features = ["static"] }
+
 [build-dependencies]
 cc = "1"

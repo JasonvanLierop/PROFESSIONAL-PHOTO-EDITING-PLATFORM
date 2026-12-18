@@ -14,6 +14,10 @@
 use std::ffi::{c_char, c_float, c_int, c_uint, c_ushort, c_void};
 use std::marker::{PhantomData, PhantomPinned};
 
+// LibRaw calls zlib (`uncompress`) for deflate-compressed DNGs. Rust links a dependency only if
+// it is used, so this links in the zlib that libz-sys builds.
+use libz_sys as _;
+
 /// A LibRaw processor (opaque; created by `libraw_init`, freed by `libraw_close`).
 #[repr(C)]
 pub struct libraw_data_t {

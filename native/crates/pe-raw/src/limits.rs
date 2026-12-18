@@ -12,7 +12,9 @@ use crate::OpenError;
 /// Largest width or height of any image: 16-bit sizes are all JPEG and LibRaw can describe.
 const MAX_SIDE: u32 = 65_535;
 
-/// Bytes per pixel of the largest raw layout LibRaw unpacks: 4 colour planes of 16 bits.
+/// Bytes per pixel of the largest integer raw layout LibRaw unpacks: 4 colour planes of 16 bits.
+/// Floating-point DNGs need 4 bytes per sample, so LibRaw refuses linear RGB ones above 2/3 of
+/// [`Limits::max_pixels`] (179 MP by default) as too big.
 const RAW_BYTES_PER_PIXEL: u64 = 8;
 /// RAW only: most sensor pixels per byte of input. LibRaw fills data missing from a truncated or
 /// crafted file with zeros and develops the whole image, so without this a few kilobytes could

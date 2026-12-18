@@ -4,7 +4,7 @@
 #
 #   ./fuzz.sh seed                    # fills corpus/<target>/ (RAW samples: npm run fixtures)
 #   ./fuzz.sh run <target> [seconds]  # default 1800 s, 2 processes; targets:
-#       decode_raw        LibRaw's parsers (seeds: the samples' headers), fast
+#       decode_raw        LibRaw's parsers (seeds: the samples' headers, seeds/raw), fast
 #       decode_raw_large  LibRaw's decoders on real compressed data, slow
 #       decode_image      JPEG, PNG and TIFF through the image crate
 #
@@ -30,6 +30,9 @@ seed() {
       head -c $((kib * 1024)) "$file" > "corpus/decode_raw_large/$(basename "$file").$kib"
     done
   done
+  # Tiny floating-point DNGs (deflate, as HDR merges write them; built like pe-raw's
+  # tests/float_dng.rs): no sample uses that decoder.
+  cp seeds/raw/* corpus/decode_raw/
   cp seeds/image/* "$FIXTURES"/images/*.jpg corpus/decode_image/
   ls corpus/*
 }

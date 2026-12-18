@@ -2,57 +2,24 @@
 //! headers claiming huge images, truncated data, and inputs the fuzzers (native/fuzz) found.
 //! Runs without the RAW samples: the RAW files here are tiny DNGs built by `dng`.
 
+mod common;
+
 use std::time::Instant;
 
+use common::{bayer_dng, Value};
 use pe_raw::{decode_image, decode_raw, Limits, OpenError, OpenOptions};
 
 /// A minimal uncompressed DNG: `width` × `height` 16-bit RGGB samples, `data` appended as is
 /// (it need not match the size the header claims).
 fn dng(width: u32, height: u32, data: &[u16]) -> Vec<u8> {
-    const SHORT: u16 = 3;
-    const LONG: u16 = 4;
-    const ASCII: u16 = 2;
-    const BYTE: u16 = 1;
-    let make = b"PE Test\0";
-    let model = b"Hostile\0";
-    // Header (8) + entry count (2) + entries (12 each) + next-IFD offset (4), then the extras.
-    let entries: u32 = 15;
-    let extra = 8 + 2 + entries * 12 + 4;
-    let (make_at, model_at) = (extra, extra + make.len() as u32);
-    let data_at = model_at + model.len() as u32;
-    let data_bytes = data.len() as u32 * 2;
-    let ifd: [(u16, u16, u32, u32); 15] = [
-        (254, LONG, 1, 0),                                // NewSubFileType: main image
-        (256, LONG, 1, width),                            // ImageWidth
-        (257, LONG, 1, height),                           // ImageLength
-        (258, SHORT, 1, 16),                              // BitsPerSample
-        (259, SHORT, 1, 1),                               // Compression: none
-        (262, SHORT, 1, 32803),                           // Photometric: CFA
-        (271, ASCII, make.len() as u32, make_at),         // Make
-        (272, ASCII, model.len() as u32, model_at),       // Model
-        (273, LONG, 1, data_at),                          // StripOffsets
-        (277, SHORT, 1, 1),                               // SamplesPerPixel
-        (278, LONG, 1, height),                           // RowsPerStrip
-        (279, LONG, 1, data_bytes),                       // StripByteCounts
-        (33421, SHORT, 2, 2 | 2 << 16),                   // CFARepeatPatternDim: 2 × 2
-        (33422, BYTE, 4, u32::from_le_bytes([0, 1, 1, 2])), // CFAPattern: RGGB
-        (50706, BYTE, 4, u32::from_le_bytes([1, 4, 0, 0])), // DNGVersion 1.4
-    ];
-    let mut out = b"II*\0".to_vec();
-    out.extend_from_slice(&8u32.to_le_bytes());
-    out.extend_from_slice(&(entries as u16).to_le_bytes());
-    for (tag, kind, count, value) in ifd {
-        out.extend_from_slice(&tag.to_le_bytes());
-        out.extend_from_slice(&kind.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(make);
-    out.extend_from_slice(model);
-    assert_eq!(out.len() as u32, data_at);
-    out.extend(data.iter().flat_map(|v| v.to_le_bytes()));
-    out
+    bayer_dng(width, height)
+        .set(258, Value::Short(vec![16])) // BitsPerSample
+        .set(259, Value::Short(vec![1])) // Compression: none
+        .set(273, Value::ChunkOffsets) // StripOffsets
+        .set(278, Value::Long(vec![height])) // RowsPerStrip
+        .set(279, Value::ChunkSizes) // StripByteCounts
+        .chunks(vec![data.iter().flat_map(|v| v.to_le_bytes()).collect()])
+        .to_bytes()
 }
 
 /// A mid-grey 64 × 64 sensor.
