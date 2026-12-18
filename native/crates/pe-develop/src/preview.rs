@@ -7,6 +7,7 @@ use std::time::Instant;
 use crate::color::ColorSpace;
 use crate::cpu::render_cpu;
 use crate::gpu::{GpuError, GpuRenderer};
+use crate::masks::MaskPlane;
 use crate::params::{build_render_params, RenderContext};
 use crate::settings::DevelopSettings;
 use crate::LinearImage;
@@ -76,6 +77,15 @@ impl PreviewRenderer {
     pub fn set_source(&mut self, image: LinearImage, context: RenderContext) {
         self.gpu_problem = None;
         self.source = Some(Source { image, context, on_gpu: false });
+    }
+
+    /// Supplies (or replaces) the AI selection plane of `target` (`subject`, `sky`, …) for the
+    /// current source, e.g. once a model has computed it. Until then masks that need it are left
+    /// out of the render (see `RenderParams::ai_pending`).
+    pub fn set_ai_plane(&mut self, target: &str, plane: MaskPlane) -> Result<(), PreviewError> {
+        let source = self.source.as_mut().ok_or(PreviewError::NoSource)?;
+        source.context.ai_planes.insert(target, std::sync::Arc::new(plane));
+        Ok(())
     }
 
     pub fn source(&self) -> Option<&LinearImage> {
@@ -159,6 +169,20 @@ mod tests {
         brighter.light.exposure = 1.0;
         assert!(r.render(&brighter).unwrap().rgba[0] > normal.rgba[0]);
         assert_eq!(r.renderer_name(), "CPU");
+    }
+
+    #[test]
+    fn an_ai_mask_renders_once_its_plane_is_supplied() {
+        let mut r = PreviewRenderer::cpu_only();
+        let plane = || MaskPlane::new(1, 1, vec![1.0]).unwrap();
+        assert!(matches!(r.set_ai_plane("sky", plane()), Err(PreviewError::NoSource)));
+        r.set_source(grey(4, 2, 0.18), RenderContext::new(false, 4, 2));
+        let masks = serde_json::json!([{ "components": [{ "type": "ai", "target": "sky" }], "adjust": { "exposure": 1 } }]);
+        let s = DevelopSettings { masks: serde_json::from_value(masks).unwrap(), ..DevelopSettings::default() };
+        let without = r.render(&s).unwrap();
+        assert_eq!(without.rgba, r.render(&DevelopSettings::default()).unwrap().rgba);
+        r.set_ai_plane("sky", plane()).unwrap();
+        assert!(r.render(&s).unwrap().rgba[0] > without.rgba[0]);
     }
 
     #[test]

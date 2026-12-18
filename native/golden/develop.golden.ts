@@ -15,6 +15,8 @@ import { downscaleImage } from "@/modules/develop/pipeline/convert";
 import { blurredLuma } from "@/modules/develop/pipeline/filters";
 import { createImage, type FloatImage, type Plane } from "@/modules/develop/pipeline/image";
 import { newPointColor, type PointColor } from "@/modules/develop/pointColor";
+import { defaultLocalAdjustments, newComponent, type BrushStroke, type ComponentMode, type LocalAdjustments, type Mask, type MaskComponent } from "@/modules/develop/masks";
+import type { AiPlaneLookup } from "@/modules/ai/segmentTypes";
 import { defaultSettings, defaultSettingsFor, mergeSettings, type DevelopSettings } from "@/modules/develop/settings";
 
 const WIDTH = 32;
@@ -47,7 +49,31 @@ interface Case {
   rawDefaults?: boolean;
   /** Size of the full-resolution original when the test photo stands for a downscaled preview. */
   fullSize?: [number, number];
+  /** Develop preview: the mask drawn as a coloured overlay. */
+  overlayMaskId?: string;
+  /** AI selection planes the caller supplies (see AI_PLANES). */
+  aiPlanes?: Array<keyof typeof AI_PLANES>;
+  /** Settings the Rust port must report as not rendered (AI selections without a plane). */
+  unsupported?: string[];
 }
+
+/**
+ * AI selection planes for the mask cases: smooth, deterministic coverage at a resolution of its
+ * own (40 × 30 for the 32 × 24 photo), as a model's output would be.
+ */
+const AI_PLANES = {
+  subject: aiPlane(40, 30, (u, v) => Math.min(1, Math.max(0, 1.6 - 3 * Math.hypot(u - 0.45, v - 0.5)))),
+  sky: aiPlane(20, 15, (_, v) => Math.min(1, Math.max(0, 1.5 - 3 * v))),
+};
+
+function aiPlane(width: number, height: number, f: (u: number, v: number) => number): Plane {
+  const data = new Float32Array(width * height);
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) data[y * width + x] = f((x + 0.5) / width, (y + 0.5) / height);
+  return { width, height, data };
+}
+
+/** Gives every mask and mask component its own id (see mask()). */
+let componentCount = 0;
 
 const CASES: Case[] = [
   { name: "default", isRaw: false, patch: {} },
@@ -276,7 +302,184 @@ const CASES: Case[] = [
       detail: { sharpening: { amount: 60, masking: 10 }, noiseReduction: { luminance: 30, color: 40 } },
     },
   },
+
+  // Masks: every component type, combination mode and local adjustment.
+  { name: "mask_linear", isRaw: false, patch: { masks: [mask([linear(0.1, 0.2, 0.9, 0.8)], { exposure: 1.2 })] } },
+  {
+    name: "mask_linear_inverted_wb",
+    isRaw: false,
+    patch: { masks: [mask([{ ...linear(0.8, 0.1, 0.3, 0.9), invert: true }], { temperature: 60, tint: -40 })] },
+  },
+  {
+    name: "mask_radial_tone",
+    isRaw: false,
+    patch: { masks: [mask([radial(0.4, 0.55, 0.3, 0.15, 30, 70)], { highlights: -60, shadows: 50, whites: 30, blacks: -40 })] },
+  },
+  {
+    name: "mask_radial_hard_inverted",
+    isRaw: true,
+    patch: { masks: [mask([radial(0.6, 0.4, 0.2, 0.35, -50, 0)], { contrast: 80, exposure: -0.6 }, { invert: true, opacity: 60 })] },
+  },
+  {
+    name: "mask_brush",
+    isRaw: false,
+    patch: {
+      masks: [
+        mask([brush([stroke([0.1, 0.2, 0.5, 0.3, 0.9, 0.2], 0.12, { feather: 0.7 }), stroke([0.2, 0.8, 0.7, 0.6], 0.08, { flow: 0.6, density: 0.8 }), stroke([0.45, 0.25, 0.55, 0.7], 0.05, { erase: true, flow: 0.7 }), stroke([0.85, 0.85], 0.1, { feather: 0 })])], {
+          saturation: 80,
+          exposure: -0.7,
+        }),
+      ],
+    },
+  },
+  {
+    name: "mask_color_range",
+    isRaw: false,
+    patch: { masks: [mask([colorRange([0.8, 0.35, 0.25], 60)], { saturation: -100, exposure: 1 })] },
+  },
+  { name: "mask_luminance_range", isRaw: false, patch: { masks: [mask([luminanceRange(50, 80, 40)], { exposure: -1, contrast: 30 })] } },
+  {
+    name: "mask_combine_add",
+    isRaw: false,
+    patch: { masks: [mask([radial(0.25, 0.3, 0.15, 0.15, 0, 40), linear(0.9, 0.9, 0.6, 0.6, "add"), brush([], "add")], { exposure: 1.5 })] },
+  },
+  {
+    name: "mask_combine_subtract",
+    isRaw: false,
+    patch: { masks: [mask([linear(0.5, 0, 0.5, 1), radial(0.5, 0.3, 0.2, 0.12, 10, 60, "subtract")], { exposure: -1.5, saturation: 40 })] },
+  },
+  {
+    name: "mask_combine_intersect",
+    isRaw: false,
+    patch: { masks: [mask([luminanceRange(20, 70, 50), { ...colorRange([0.3, 0.5, 0.8], 70, "intersect"), invert: true }], { temperature: -70, exposure: 0.8 })] },
+  },
+  { name: "mask_local_clarity", isRaw: false, patch: { masks: [mask([radial(0.5, 0.5, 0.4, 0.3, 0, 80)], { clarity: 100, contrast: -50 })] } },
+  { name: "mask_local_clarity_negative", isRaw: true, patch: { masks: [mask([linear(0, 0.5, 1, 0.5)], { clarity: -80, shadows: 40 })] } },
+  {
+    name: "mask_several_in_order",
+    isRaw: false,
+    patch: {
+      masks: [
+        mask([linear(0.5, 1, 0.5, 0.3)], { exposure: 1 }),
+        mask([radial(0.3, 0.4, 0.3, 0.3, 0, 50)], { temperature: 50, saturation: -60 }),
+        mask([colorRange([0.6, 0.6, 0.3], 60)], { exposure: -2, whites: 80 }, { opacity: 50 }),
+        // Hidden, zero opacity or without an adjustment: left out.
+        mask([linear(0, 0, 1, 1)], { exposure: 3 }, { visible: false }),
+        mask([linear(0, 0, 1, 1)], { exposure: 3 }, { opacity: 0 }),
+        mask([linear(0, 0, 1, 1)], {}),
+      ],
+    },
+  },
+  {
+    name: "mask_overlay",
+    isRaw: false,
+    overlayMaskId: "overlay",
+    patch: { masks: [mask([radial(0.5, 0.5, 0.25, 0.2, 0, 50)], { exposure: 0.5 }, { id: "overlay" })] },
+  },
+  {
+    name: "mask_overlay_hidden",
+    isRaw: false,
+    overlayMaskId: "overlay",
+    patch: { masks: [mask([linear(0.2, 0.2, 0.8, 0.8)], { exposure: 2 }, { id: "overlay", visible: false })] },
+  },
+  // AI selections enter as planes from the caller; without its plane a mask is left out.
+  {
+    name: "mask_ai",
+    isRaw: false,
+    aiPlanes: ["subject", "sky"],
+    patch: { masks: [mask([ai("subject"), { ...linear(0, 0, 1, 1, "intersect"), invert: true }], { exposure: 1.2 }), mask([ai("sky")], { temperature: -50, saturation: 50 })] },
+  },
+  {
+    name: "mask_ai_missing",
+    isRaw: false,
+    aiPlanes: ["subject"],
+    unsupported: ["masks.1.components.1"],
+    patch: { masks: [mask([ai("subject")], { exposure: -1.5 }), mask([linear(0, 0, 1, 1), ai("sky", "add")], { exposure: 2 })] },
+  },
+  // A preview of a 2× larger original: positions and brush sizes are relative, clarity scales.
+  {
+    name: "mask_preview_scaled",
+    isRaw: true,
+    fullSize: [WIDTH * 2, HEIGHT * 2],
+    aiPlanes: ["subject"],
+    patch: {
+      masks: [
+        mask([brush([stroke([0.2, 0.3, 0.8, 0.7], 0.1)]), radial(0.7, 0.3, 0.15, 0.2, 20, 40, "add")], { exposure: 0.9, clarity: 70 }),
+        mask([ai("subject"), luminanceRange(30, 100, 20, "intersect")], { highlights: -70, saturation: 30 }),
+      ],
+    },
+  },
+  // With crop, straighten, Transform and lens corrections the masks stay on the same content.
+  {
+    name: "mask_geometry",
+    isRaw: true,
+    rawDefaults: true,
+    aiPlanes: ["subject"],
+    patch: {
+      crop: { ...crop(0.1, 0.05, 0.85, 0.9), angle: 6 },
+      geometry: { vertical: 25, rotate: -4, scale: 105 },
+      optics: { distortion: 40, vignetting: 30, caRedCyan: 40 },
+      masks: [
+        mask([radial(0.4, 0.5, 0.25, 0.2, 15, 60), brush([stroke([0.6, 0.2, 0.8, 0.8], 0.07, { feather: 0.3 })], "add")], { exposure: 1.1, clarity: 40 }),
+        mask([ai("subject"), linear(0.1, 0.1, 0.9, 0.9, "subtract")], { temperature: 40, contrast: 40 }),
+      ],
+    },
+  },
+  {
+    name: "mask_preview_geometry_everything",
+    isRaw: true,
+    fullSize: [WIDTH * 2, HEIGHT * 2],
+    aiPlanes: ["sky"],
+    patch: {
+      crop: { ...crop(0.05, 0.1, 0.9, 0.95), angle: -9 },
+      geometry: { horizontal: -20, offsetX: 8 },
+      effects: { clarity: 30, texture: 20, vignette: { amount: -30 }, grain: { amount: 25 } },
+      detail: { sharpening: { amount: 70, masking: 15 }, noiseReduction: { luminance: 20 } },
+      masks: [
+        mask([ai("sky"), colorRange([0.5, 0.6, 0.9], 50, "add")], { exposure: -0.8, clarity: -50, saturation: 60 }),
+        mask([luminanceRange(0, 30, 30)], { shadows: 80, blacks: 50, tint: 30 }, { invert: true, opacity: 70 }),
+        mask([radial(0.5, 0.5, 0.45, 0.3, -20, 90)], { exposure: 4, whites: -100 }),
+      ],
+    },
+  },
 ];
+
+/** A mask with unique component ids (the web app's brush cache is keyed by component id). */
+function mask(components: MaskComponent[], adjust: Partial<LocalAdjustments>, extra: Partial<Mask> = {}): Mask {
+  return { id: `mask-${++componentCount}`, name: "Mask", visible: true, invert: false, opacity: 100, components, adjust: { ...defaultLocalAdjustments(), ...adjust }, ...extra };
+}
+
+function component<T extends MaskComponent["type"]>(type: T, mode: ComponentMode, fields: object): MaskComponent {
+  return { ...newComponent(type, `component-${++componentCount}`, mode), ...fields } as MaskComponent;
+}
+
+function linear(x0: number, y0: number, x1: number, y1: number, mode: ComponentMode = "add") {
+  return component("linear", mode, { x0, y0, x1, y1 });
+}
+
+function radial(cx: number, cy: number, rx: number, ry: number, angle: number, feather: number, mode: ComponentMode = "add") {
+  return component("radial", mode, { cx, cy, rx, ry, angle, feather });
+}
+
+function brush(strokes: BrushStroke[], mode: ComponentMode = "add") {
+  return component("brush", mode, { strokes });
+}
+
+function stroke(points: number[], size: number, options: Partial<BrushStroke> = {}): BrushStroke {
+  return { size, feather: 0.5, flow: 1, density: 1, erase: false, points, ...options };
+}
+
+function colorRange(sample: [number, number, number], range: number, mode: ComponentMode = "add") {
+  return component("color", mode, { sample, range });
+}
+
+function luminanceRange(low: number, high: number, smoothness: number, mode: ComponentMode = "add") {
+  return component("luminance", mode, { low, high, smoothness });
+}
+
+function ai(target: "subject" | "sky", mode: ComponentMode = "add") {
+  return component("ai", mode, { target });
+}
 
 function crop(left: number, top: number, right: number, bottom: number) {
   return { left, top, right, bottom };
@@ -350,15 +553,17 @@ function filterGolden(source: FloatImage) {
 test("write golden data", () => {
   const source = testImage();
   const toSrgb = conversionMatrix("rec2020", "srgb");
-  const cases = CASES.map(({ name, isRaw, patch, rawDefaults, fullSize }) => {
+  const cases = CASES.map(({ name, isRaw, patch, rawDefaults, fullSize, overlayMaskId, aiPlanes = [], unsupported = [] }) => {
     const settings: DevelopSettings = mergeSettings(rawDefaults ? defaultSettingsFor(true) : defaultSettings(), patch);
     const [fullWidth, fullHeight] = fullSize ?? [WIDTH, HEIGHT];
-    const params = buildRenderParams(settings, { isRaw, srcWidth: WIDTH, srcHeight: HEIGHT, fullWidth, fullHeight });
+    const ai: AiPlaneLookup = (target) => (aiPlanes.includes(target as keyof typeof AI_PLANES) ? { plane: AI_PLANES[target as keyof typeof AI_PLANES], version: target } : null);
+    const params = buildRenderParams(settings, { isRaw, srcWidth: WIDTH, srcHeight: HEIGHT, fullWidth, fullHeight, overlayMaskId, ai });
     const encoded = renderCpu({ source, params });
     const srgb = outputTransform(encoded, toSrgb);
     const rgb = (img: FloatImage) => compact(img.data);
     const { width, height } = encoded;
-    return { name, isRaw, fullWidth, fullHeight, settings, width, height, encoded: rgb(encoded), srgb: rgb(srgb) };
+    const planes = Object.fromEntries(aiPlanes.map((t) => [t, { width: AI_PLANES[t].width, height: AI_PLANES[t].height, data: planeValues(AI_PLANES[t]) }]));
+    return { name, isRaw, fullWidth, fullHeight, overlayMaskId, aiPlanes: planes, unsupported, settings, width, height, encoded: rgb(encoded), srgb: rgb(srgb) };
   });
   const out = {
     note: "Generated by native/golden/develop.golden.ts from the TypeScript CPU reference renderer. Do not edit.",

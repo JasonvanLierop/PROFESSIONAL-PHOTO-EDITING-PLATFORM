@@ -6,6 +6,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::masks::settings::{sanitize_masks, ComponentShape, Mask};
+use crate::masks::{missing_ai_planes, AiPlanes};
 use crate::profiles::is_known_profile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -380,6 +382,8 @@ pub struct DevelopSettings {
     pub calibration: Calibration,
     pub geometry: Geometry,
     pub crop: Crop,
+    /// Local adjustments, applied in order (see masks/).
+    pub masks: Vec<Mask>,
 }
 
 impl Default for DevelopSettings {
@@ -401,6 +405,7 @@ impl Default for DevelopSettings {
             calibration: Calibration::default(),
             geometry: Geometry::default(),
             crop: Crop::default(),
+            masks: Vec::new(),
         }
     }
 }
@@ -422,6 +427,8 @@ fn clamp_all<'a>(values: impl IntoIterator<Item = &'a mut f64>, min: f64, max: f
 impl DevelopSettings {
     /// Clamps every slider into its valid range (the RANGES table in settings.ts; non-finite
     /// values become 0, as in `clampSettings`). Point colours are not sliders and stay as they are.
+    /// Masks are validated like the web app validates them on load (`sanitizeMasks`): settings can
+    /// come from untrusted files, and the brush budget bounds the rasterisation work.
     pub fn clamped(&self) -> DevelopSettings {
         let mut s = self.clone();
         s.profile_amount = clamp_or_zero(s.profile_amount, 0.0, 200.0);
@@ -488,6 +495,7 @@ impl DevelopSettings {
         let c = &mut s.crop;
         clamp_all([&mut c.left, &mut c.top, &mut c.right, &mut c.bottom], 0.0, 1.0);
         c.angle = clamp_or_zero(c.angle, -45.0, 45.0);
+        s.masks = sanitize_masks(&s.masks);
         s
     }
 }
@@ -497,7 +505,7 @@ const WEB_DEFAULTS: &str = include_str!("../tests/golden/default-settings.json")
 
 /// Settings (dotted paths) this port renders completely. Everything else must be at its
 /// default value; `profile` and `whiteBalance.mode` are checked separately below.
-const SUPPORTED_PATHS: [&str; 22] = [
+const SUPPORTED_PATHS: [&str; 23] = [
     "profile",
     "profileAmount",
     "whiteBalance.temperature",
@@ -514,6 +522,8 @@ const SUPPORTED_PATHS: [&str; 22] = [
     "calibration",
     "geometry",
     "crop",
+    // Except AI selections without a plane and unknown component types (checked below).
+    "masks",
     "optics.lensProfile",
     "optics.distortion",
     "optics.vignetting",
@@ -526,9 +536,11 @@ const SUPPORTED_PATHS: [&str; 22] = [
 ];
 
 /// Dotted paths of settings that differ from the web app's defaults but are not rendered by
-/// this port yet (for example `masks`), plus settings it renders only in part
-/// (a profile it does not know, automatic white balance).
-pub fn unsupported_settings(settings: &Value) -> Vec<String> {
+/// this port yet (for example `creative`), plus settings it renders only in part: a profile it
+/// does not know, automatic white balance, mask components of an unknown type, and AI mask
+/// components (`masks.2.components.0`) whose selection plane is not in `ai_planes` (the render
+/// leaves those masks out).
+pub fn unsupported_settings(settings: &Value, ai_planes: &AiPlanes) -> Vec<String> {
     let defaults: Value = serde_json::from_str(WEB_DEFAULTS).expect("embedded defaults are valid JSON");
     let mut out = Vec::new();
     if let (Some(obj), Some(def)) = (settings.as_object(), defaults.as_object()) {
@@ -545,6 +557,21 @@ pub fn unsupported_settings(settings: &Value) -> Vec<String> {
     }
     if settings.pointer("/whiteBalance/mode").and_then(Value::as_str).is_some_and(|m| m == "auto") {
         out.push("whiteBalance.mode".into());
+    }
+    if let Some(masks) = settings.get("masks") {
+        match serde_json::from_value::<Vec<Mask>>(masks.clone()) {
+            Ok(masks) => {
+                for (i, m) in masks.iter().enumerate() {
+                    for (j, c) in m.components.iter().enumerate() {
+                        if c.shape == ComponentShape::Unknown {
+                            out.push(format!("masks.{i}.components.{j}"));
+                        }
+                    }
+                }
+                out.extend(missing_ai_planes(&masks, ai_planes));
+            }
+            Err(_) => out.push("masks".into()),
+        }
     }
     out
 }
@@ -585,7 +612,7 @@ mod tests {
         let v: Value = serde_json::from_str(WEB_DEFAULTS).unwrap();
         let s: DevelopSettings = serde_json::from_value(v.clone()).unwrap();
         assert_eq!(s, DevelopSettings::default());
-        assert!(unsupported_settings(&v).is_empty());
+        assert!(unsupported_settings(&v, &AiPlanes::default()).is_empty());
     }
 
     #[test]
@@ -603,9 +630,19 @@ mod tests {
         v["whiteBalance"]["mode"] = "auto".into();
         v["light"]["exposure"] = 1.into();
         v["colorGrading"]["global"]["saturation"] = 20.into();
-        let mut list = unsupported_settings(&v);
+        v["masks"] = serde_json::json!([
+            { "id": "a", "components": [{ "type": "radial" }, { "type": "ai", "target": "sky" }], "adjust": { "exposure": 1 } },
+            { "id": "b", "components": [{ "type": "hologram" }], "adjust": { "exposure": 1 } },
+            { "id": "c", "components": [{ "type": "ai", "target": "person" }], "adjust": { "exposure": 0 } },
+        ]);
+        let mut list = unsupported_settings(&v, &AiPlanes::default());
         list.sort();
-        assert_eq!(list, ["optics.chromaticAberration", "profile", "retouch", "whiteBalance.mode"]);
+        assert_eq!(list, ["masks.0.components.1", "masks.1.components.0", "optics.chromaticAberration", "profile", "retouch", "whiteBalance.mode"]);
+        let mut ai = AiPlanes::default();
+        ai.insert("sky", std::sync::Arc::new(crate::masks::MaskPlane::new(1, 1, vec![1.0]).unwrap()));
+        assert!(!unsupported_settings(&v, &ai).contains(&"masks.0.components.1".to_string()));
+        v["masks"] = serde_json::json!({ "not": "a list" });
+        assert!(unsupported_settings(&v, &ai).contains(&"masks".to_string()));
     }
 
     #[test]
@@ -613,7 +650,7 @@ mod tests {
         let mut v: Value = serde_json::from_str(WEB_DEFAULTS).unwrap();
         for id in ["standard", "neutral", "vivid", "portrait", "landscape", "monochrome", "matte", "cinematic", "vintage"] {
             v["profile"] = id.into();
-            assert!(unsupported_settings(&v).is_empty(), "{id}");
+            assert!(unsupported_settings(&v, &AiPlanes::default()).is_empty(), "{id}");
         }
     }
 

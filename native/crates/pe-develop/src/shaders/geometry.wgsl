@@ -19,32 +19,42 @@ fn sample_source(pos: vec2<f32>) -> vec3<f32> {
     return (a + (b - a) * f.x) * (1.0 - f.y) + (d + (e - d) * f.x) * f.y;
 }
 
+// Where output pixel `pixel` samples the source (green channel), in continuous source pixel
+// coordinates, and that position relative to the source centre, normalised by the half-diagonal.
+struct SourcePosition {
+    green: vec2<f32>,
+    normalised: vec2<f32>,
+};
+
+fn source_position(pixel: vec2<u32>) -> SourcePosition {
+    let out_size = vec2<f32>(params.dims.xy);
+    let centre = vec2<f32>(params.src_dims.xy) * 0.5;
+    let radius = params.geo_ca.z;
+    if (params.src_dims.z == 1u) {
+        // Exactly the pixel's own centre (the f32 mapping below would be off by its rounding).
+        let g = vec2<f32>(pixel) + 0.5;
+        return SourcePosition(g, (g - centre) / radius);
+    }
+    // Output pixel centre relative to the crop centre, rotated by the straighten angle,
+    // normalised, then through the inverse perspective and the lens distortion.
+    let l = (vec2<f32>(pixel) + 0.5 - out_size * 0.5) * (params.geo_crop.zw / out_size);
+    let cs = params.geo_lens.x;
+    let sn = params.geo_lens.y;
+    let t = vec3<f32>((params.geo_crop.xy + vec2<f32>(cs * l.x - sn * l.y, sn * l.x + cs * l.y) - centre) / radius, 1.0);
+    let u = vec2<f32>(dot(params.geo_h0.xyz, t), dot(params.geo_h1.xyz, t)) / dot(params.geo_h2.xyz, t);
+    let d = u * (1.0 + params.geo_lens.z * dot(u, u));
+    return SourcePosition(d * radius + centre, d);
+}
+
 // Linear RGB of output pixel `pixel`, lens vignetting corrected; black where a rotation or
 // perspective leaves no photo.
 fn geometry_sample(pixel: vec2<u32>) -> vec3<f32> {
-    let out_size = vec2<f32>(params.dims.xy);
     let src_size = vec2<f32>(params.src_dims.xy);
     let centre = src_size * 0.5;
     let radius = params.geo_ca.z;
-
-    // `d`: the source position relative to its centre, normalised by the half-diagonal.
-    var d: vec2<f32>;
-    var g: vec2<f32>;
-    if (params.src_dims.z == 1u) {
-        // Exactly the pixel's own centre (the f32 mapping below would be off by its rounding).
-        g = vec2<f32>(pixel) + 0.5;
-        d = (g - centre) / radius;
-    } else {
-        // Output pixel centre relative to the crop centre, rotated by the straighten angle,
-        // normalised, then through the inverse perspective and the lens distortion.
-        let l = (vec2<f32>(pixel) + 0.5 - out_size * 0.5) * (params.geo_crop.zw / out_size);
-        let cs = params.geo_lens.x;
-        let sn = params.geo_lens.y;
-        let t = vec3<f32>((params.geo_crop.xy + vec2<f32>(cs * l.x - sn * l.y, sn * l.x + cs * l.y) - centre) / radius, 1.0);
-        let u = vec2<f32>(dot(params.geo_h0.xyz, t), dot(params.geo_h1.xyz, t)) / dot(params.geo_h2.xyz, t);
-        d = u * (1.0 + params.geo_lens.z * dot(u, u));
-        g = d * radius + centre;
-    }
+    let pos = source_position(pixel);
+    let g = pos.green;
+    let d = pos.normalised;
 
     // Green decides whether the pixel shows the photo; red and blue (shifted by the CA
     // correction) are clamped to the edge.
