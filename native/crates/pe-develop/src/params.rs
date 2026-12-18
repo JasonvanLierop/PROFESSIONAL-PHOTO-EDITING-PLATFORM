@@ -4,6 +4,7 @@
 
 use crate::color::{hsv_to_rgb, luma, mul_mat3, white_balance_gains, Mat3, Vec3};
 use crate::geometry::GeometryParams;
+use crate::masks::{build_mask_params, AiPlanes, MaskParams};
 use crate::profiles::resolve_effective_settings;
 use crate::settings::{Calibration, DevelopSettings, GradeWheel, PointColor};
 use crate::tone_lut::build_tone_lut;
@@ -27,12 +28,25 @@ pub struct RenderContext {
     /// size.
     pub full_width: u32,
     pub full_height: u32,
+    /// AI selection planes computed for this photo (see masks/mod.rs).
+    pub ai_planes: AiPlanes,
+    /// Develop preview only: the mask (by id) drawn as a coloured overlay.
+    pub overlay_mask_id: Option<String>,
 }
 
 impl RenderContext {
     /// Context for rendering an image at its full resolution.
     pub fn new(is_raw: bool, width: u32, height: u32) -> Self {
-        RenderContext { is_raw, baseline_exposure: 0.0, src_width: width, src_height: height, full_width: width, full_height: height }
+        RenderContext {
+            is_raw,
+            baseline_exposure: 0.0,
+            src_width: width,
+            src_height: height,
+            full_width: width,
+            full_height: height,
+            ai_planes: AiPlanes::default(),
+            overlay_mask_id: None,
+        }
     }
 }
 
@@ -111,9 +125,21 @@ pub struct RenderParams {
     /// Grain cell size in rendered pixels.
     pub grain_size: f64,
     pub grain_roughness: f64,
+
+    /// Masks (local adjustments) that change something, in order.
+    pub masks: Vec<MaskParams>,
+    /// Source width and height divided by the long side (mask distances use this space).
+    pub mask_aspect: [f64; 2],
+    /// AI targets that active masks need but the context does not have; those masks are left out.
+    pub ai_pending: Vec<String>,
 }
 
 impl RenderParams {
+    /// Whether the masks need the blurred luma of the colour-stage image (a mask uses Clarity).
+    pub fn mask_clarity_needed(&self) -> bool {
+        self.masks.iter().any(|m| m.adjust.clarity != 0.0)
+    }
+
     /// Width and height of the rendered image (the crop).
     pub fn output_size(&self) -> (u32, u32) {
         (self.geometry.out_width, self.geometry.out_height)
@@ -185,6 +211,9 @@ pub fn build_render_params(settings: &DevelopSettings, ctx: &RenderContext) -> R
     let grain = &fx.grain;
     let nr = &s.detail.noise_reduction;
     let sharpening = &s.detail.sharpening;
+    let long_side = ctx.full_width.max(ctx.full_height).max(1) as f64;
+    let mask_aspect = [ctx.full_width as f64 / long_side, ctx.full_height as f64 / long_side];
+    let mask_set = build_mask_params(&s.masks, mask_aspect, ctx.overlay_mask_id.as_deref(), &ctx.ai_planes);
 
     RenderParams {
         geometry: GeometryParams::new(&s, ctx.src_width, ctx.src_height),
@@ -237,5 +266,9 @@ pub fn build_render_params(settings: &DevelopSettings, ctx: &RenderContext) -> R
         grain_amount: grain.amount / 100.0,
         grain_size: ((1.0 + (grain.size / 100.0) * 4.0) * scale.max(0.25)).max(1.0),
         grain_roughness: grain.roughness / 100.0,
+
+        masks: mask_set.masks,
+        mask_aspect,
+        ai_pending: mask_set.ai_pending,
     }
 }

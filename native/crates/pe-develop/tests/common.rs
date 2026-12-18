@@ -2,6 +2,10 @@
 #![allow(dead_code)] // each test binary uses a different part of this module
 //! native/golden/develop.golden.ts (the TypeScript CPU reference renderer).
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use pe_develop::masks::{AiPlanes, MaskPlane};
 use pe_develop::params::RenderContext;
 use pe_develop::settings::{unsupported_settings, DevelopSettings};
 use pe_develop::LinearImage;
@@ -17,12 +21,28 @@ pub struct GoldenCase {
     pub full_width: u32,
     #[serde(rename = "fullHeight")]
     pub full_height: u32,
+    /// Develop preview: the mask drawn as an overlay.
+    #[serde(rename = "overlayMaskId", default)]
+    pub overlay_mask_id: Option<String>,
+    /// AI selection planes by target.
+    #[serde(rename = "aiPlanes", default)]
+    pub ai_planes: BTreeMap<String, GoldenAiPlane>,
+    /// What `unsupported_settings` must report (AI selections without a plane).
+    #[serde(default)]
+    pub unsupported: Vec<String>,
     pub settings: serde_json::Value,
     /// Output size (the crop).
     pub width: u32,
     pub height: u32,
     pub encoded: Vec<f32>,
     pub srgb: Vec<f32>,
+}
+
+#[derive(Deserialize)]
+pub struct GoldenAiPlane {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<f32>,
 }
 
 #[derive(Deserialize)]
@@ -117,11 +137,22 @@ impl Golden {
 
 impl GoldenCase {
     pub fn context(&self, golden: &Golden) -> RenderContext {
-        RenderContext { full_width: self.full_width, full_height: self.full_height, ..RenderContext::new(self.is_raw, golden.width, golden.height) }
+        let mut ai_planes = AiPlanes::default();
+        for (target, p) in &self.ai_planes {
+            ai_planes.insert(target.clone(), Arc::new(MaskPlane::new(p.width, p.height, p.data.clone()).expect("valid AI plane")));
+        }
+        RenderContext {
+            full_width: self.full_width,
+            full_height: self.full_height,
+            ai_planes,
+            overlay_mask_id: self.overlay_mask_id.clone(),
+            ..RenderContext::new(self.is_raw, golden.width, golden.height)
+        }
     }
 
-    pub fn settings(&self) -> DevelopSettings {
-        assert!(unsupported_settings(&self.settings).is_empty(), "{}: case uses settings the port cannot render", self.name);
+    /// The settings of the case; checks that the port reports exactly what it cannot render.
+    pub fn settings(&self, context: &RenderContext) -> DevelopSettings {
+        assert_eq!(unsupported_settings(&self.settings, &context.ai_planes), self.unsupported, "{}: unsupported settings", self.name);
         serde_json::from_value(self.settings.clone()).expect("settings deserialise")
     }
 }

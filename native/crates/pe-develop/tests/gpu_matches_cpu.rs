@@ -7,8 +7,11 @@ mod common;
 
 use pe_develop::color::ColorSpace;
 use pe_develop::cpu::render_cpu;
+use std::sync::Arc;
+
 use pe_develop::geometry::GeometryParams;
 use pe_develop::gpu::GpuRenderer;
+use pe_develop::masks::MaskPlane;
 use pe_develop::params::{build_render_params, RenderContext};
 use pe_develop::settings::DevelopSettings;
 use pe_develop::LinearImage;
@@ -53,7 +56,8 @@ fn gpu_matches_cpu_on_every_golden_case() {
     let image = golden.image();
     gpu.set_source(&image).unwrap();
     for case in &golden.cases {
-        let params = build_render_params(&case.settings(), &case.context(&golden));
+        let context = case.context(&golden);
+        let params = build_render_params(&case.settings(&context), &context);
         let cpu = render_cpu(&image, &params, ColorSpace::Srgb);
         let out = gpu.render(&params, ColorSpace::Srgb, true).unwrap();
         assert_eq!((out.width, out.height), (cpu.width, cpu.height), "{}: output size", case.name);
@@ -173,6 +177,72 @@ fn gpu_matches_cpu_with_geometry_on_a_larger_image() {
     }
 }
 
+/// Three masks as an editor would make them: a graduated sky (linear), a vignette-like radial
+/// with Clarity, and a painted brush mask intersected with a colour range.
+fn three_masks(clarity: f64) -> serde_json::Value {
+    serde_json::json!([
+        { "id": "sky", "components": [{ "type": "linear", "x0": 0.5, "y0": 0.0, "x1": 0.5, "y1": 0.45 }],
+          "adjust": { "exposure": -0.8, "temperature": -30, "saturation": 20 } },
+        { "id": "spot", "components": [{ "type": "radial", "cx": 0.45, "cy": 0.55, "rx": 0.3, "ry": 0.2, "angle": 15, "feather": 60 }],
+          "adjust": { "exposure": 0.6, "clarity": clarity, "shadows": 30 } },
+        { "id": "paint", "components": [
+            { "type": "brush", "strokes": [
+                { "size": 0.05, "feather": 0.6, "flow": 0.8, "density": 1, "erase": false, "points": [0.1, 0.7, 0.3, 0.8, 0.5, 0.75, 0.7, 0.9] },
+                { "size": 0.02, "feather": 0.2, "flow": 1, "density": 1, "erase": true, "points": [0.3, 0.7, 0.3, 0.9] }
+            ] },
+            { "type": "color", "mode": "intersect", "sample": [0.5, 0.45, 0.4], "range": 70 }
+          ],
+          "adjust": { "contrast": 40, "tint": 20 } }
+    ])
+}
+
+fn with_masks(mut settings: DevelopSettings, masks: serde_json::Value) -> DevelopSettings {
+    settings.masks = serde_json::from_value(masks).unwrap();
+    settings
+}
+
+#[test]
+fn gpu_matches_cpu_with_masks_on_a_larger_image() {
+    let Some(mut gpu) = renderer() else { return };
+    let (w, h) = (1200, 800);
+    let image = detailed_image(w, h);
+    gpu.set_source(&image).unwrap();
+    let mut ctx = RenderContext::new(true, w, h);
+    // An AI selection at its own resolution (the web app computes them at 1024 px).
+    let subject: Vec<f32> = (0..300 * 200).map(|i| (((i % 300) as f32 / 300.0) * ((i / 300) as f32 / 200.0) * 3.0).min(1.0)).collect();
+    ctx.ai_planes.insert("subject", Arc::new(MaskPlane::new(300, 200, subject).unwrap()));
+    let mut masks = three_masks(60.0);
+    masks.as_array_mut().unwrap().push(serde_json::json!({ "id": "ai", "components": [{ "type": "ai", "target": "subject" }], "adjust": { "highlights": -50 } }));
+    let mut geometry = with_masks(DevelopSettings::default(), masks.clone());
+    geometry.crop.left = 0.08;
+    geometry.crop.right = 0.93;
+    geometry.crop.top = 0.04;
+    geometry.crop.bottom = 0.9;
+    geometry.crop.angle = -2.5;
+    geometry.optics.distortion = 20.0;
+    // Masks without and with the other planes in the buffer, then the same masks again: the mask
+    // planes must be uploaded again after a render that used their place for blurred planes.
+    let runs = [
+        ("masks", with_masks(DevelopSettings::default(), masks.clone()), FLOAT_TOLERANCE),
+        ("every blur pass, no masks", blur_settings(), AMPLIFIED_TOLERANCE),
+        ("masks + every blur pass", with_masks(blur_settings(), masks.clone()), AMPLIFIED_TOLERANCE),
+        ("masks again", with_masks(DevelopSettings::default(), masks), FLOAT_TOLERANCE),
+        ("masks + geometry", geometry, LARGE_RESAMPLED_TOLERANCE),
+    ];
+    for (name, settings, tolerance) in runs {
+        let params = build_render_params(&settings, &ctx);
+        assert!(params.ai_pending.is_empty());
+        let cpu = render_cpu(&image, &params, ColorSpace::Srgb);
+        let out = gpu.render(&params, ColorSpace::Srgb, true).unwrap();
+        let (de, ie) = common::max_diff(&out.encoded, &cpu.encoded);
+        let (ds, _) = common::max_diff(&out.output, &cpu.output);
+        println!("{name}: encoded max diff {de:.2e}  sRGB max diff {ds:.2e}");
+        assert!(de <= tolerance, "{name}: encoded value {ie} differs by {de} (gpu {} vs cpu {})", out.encoded[ie], cpu.encoded[ie]);
+        assert!(ds <= tolerance, "{name}: sRGB differs by {ds}");
+        assert_bytes_match(name, &out.rgba8, &cpu.output);
+    }
+}
+
 /// Median GPU time (compute incl. wait, read-back) of a few renders, after one warm-up render.
 fn median_ms(gpu: &mut GpuRenderer, settings: &DevelopSettings, w: u32, h: u32) -> f64 {
     let params = build_render_params(settings, &RenderContext::new(false, w, h));
@@ -197,7 +267,7 @@ fn renders_a_preview_sized_image() {
     let base = median_ms(&mut gpu, &DevelopSettings::default(), w, h);
     println!("  no blur pass: {base:.1} ms");
     type Edit = fn(&mut DevelopSettings);
-    let passes: [(&str, Edit); 7] = [
+    let passes: [(&str, Edit); 9] = [
         ("noise reduction (luminance 50)", |s| s.detail.noise_reduction.luminance = 50.0),
         ("noise reduction (colour 25, RAW default)", |s| s.detail.noise_reduction.color = 25.0),
         ("dehaze +50", |s| s.effects.dehaze = 50.0),
@@ -208,6 +278,8 @@ fn renders_a_preview_sized_image() {
             s.detail.sharpening.masking = 20.0;
         }),
         ("all of them", |s| *s = blur_settings()),
+        ("3 masks (linear, radial, brush × colour range)", |s| *s = with_masks(DevelopSettings::default(), three_masks(0.0))),
+        ("3 masks, one with local clarity", |s| *s = with_masks(DevelopSettings::default(), three_masks(60.0))),
     ];
     for (name, edit) in passes {
         let mut settings = DevelopSettings::default();

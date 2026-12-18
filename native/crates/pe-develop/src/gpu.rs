@@ -3,10 +3,11 @@
 //!
 //! The source image is uploaded once ([`GpuRenderer::set_source`]); each render only uploads the
 //! parameters and the tone LUT. Without blur-based settings a render is one dispatch plus the
-//! read-back; each blur pass (noise reduction, dehaze, clarity, texture, sharpening) adds its own
-//! dispatches, in the order of pipeline.rs.
+//! read-back; each blur pass (noise reduction, dehaze, clarity, texture, mask clarity, sharpening)
+//! adds its own dispatches, in the order of pipeline.rs. Mask planes (brush strokes, AI selections)
+//! are uploaded when they change.
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
@@ -15,6 +16,8 @@ use wgpu::util::DeviceExt;
 use crate::color::{conversion_matrix, ColorSpace, Mat3, Vec3};
 use crate::cpu::dehaze::{dark_channel_factor, estimate_atmosphere, stats_proxy, DARK_CHANNEL_SIGMA, NO_ATMOSPHERE, STATS_PROXY_SIZE};
 use crate::cpu::filters::{blur_plan, gaussian_kernel, reduced_size, MAX_KERNEL_RADIUS};
+use crate::masks::settings::{MAX_COMPONENTS, MAX_MASKS};
+use crate::masks::MaskPlane;
 use crate::params::{GradeParams, RenderParams, MAX_POINT_COLORS};
 use crate::pipeline::Stage;
 use crate::tone_lut::LUT_SIZE;
@@ -30,6 +33,7 @@ const SHADER: &str = concat!(
     include_str!("shaders/dehaze.wgsl"),
     include_str!("shaders/filters.wgsl"),
     include_str!("shaders/noise_reduction.wgsl"),
+    include_str!("shaders/masks.wgsl"),
 );
 
 /// Binding numbers of group 0 (see develop.wgsl). Each entry point uses a subset of them.
@@ -44,6 +48,7 @@ mod binding {
     pub const PLANES: u32 = 7;
     pub const PLANE_IN: u32 = 8;
     pub const PLANE_OUT: u32 = 9;
+    pub const MASKS: u32 = 10;
 }
 
 /// Storage buffers used by one entry point at most (develop_to_output). More than wgpu's
@@ -70,12 +75,17 @@ impl PlaneInfo {
     }
 }
 
-/// The blurred planes of one render, packed into one buffer (unused ones stay zero).
+/// The planes of one render, packed into one buffer (unused ones stay zero).
 #[derive(Default)]
 struct PlaneLayout {
+    /// Mask planes (brush strokes, AI selections) uploaded from the CPU, each once. They come
+    /// first, so their offsets do not depend on the other settings and an unchanged set of planes
+    /// is not uploaded again.
+    uploaded: Vec<(Arc<MaskPlane>, PlaneInfo)>,
     dark: PlaneInfo,
     clarity: PlaneInfo,
     texture: PlaneInfo,
+    mask_clarity: PlaneInfo,
     sharpen: PlaneInfo,
     /// Total size in floats.
     len: u64,
@@ -84,6 +94,13 @@ struct PlaneLayout {
 impl PlaneLayout {
     fn new(p: &RenderParams, width: u32, height: u32) -> Self {
         let mut layout = PlaneLayout::default();
+        for plane in p.masks.iter().flat_map(|m| &m.components).filter_map(|c| c.plane.as_ref()) {
+            if layout.uploaded.iter().all(|(known, _)| known.id() != plane.id()) {
+                let info = PlaneInfo { offset: layout.len as u32, width: plane.width(), height: plane.height(), factor: 1 };
+                layout.len += info.len();
+                layout.uploaded.push((plane.clone(), info));
+            }
+        }
         let mut place = |needed: bool, factor: u32| {
             if !needed {
                 return PlaneInfo::default();
@@ -96,12 +113,23 @@ impl PlaneLayout {
         let dark = place(p.dark_channel_needed(), dark_channel_factor(width, height));
         let clarity = place(p.clarity != 0.0, blur_plan(p.clarity_sigma).0);
         let texture = place(p.texture != 0.0, blur_plan(p.texture_sigma).0);
+        let mask_clarity = place(p.mask_clarity_needed(), blur_plan(p.clarity_sigma).0);
         let sharpen = place(p.sharpening_active(), blur_plan(p.sharpen_sigma).0);
-        PlaneLayout { dark, clarity, texture, sharpen, ..layout }
+        PlaneLayout { dark, clarity, texture, mask_clarity, sharpen, ..layout }
     }
 
-    fn largest(&self) -> u64 {
-        [self.dark, self.clarity, self.texture, self.sharpen].iter().map(PlaneInfo::len).max().unwrap_or(0)
+    /// The largest plane the blur passes compute (the size of their work buffers).
+    fn largest_blurred(&self) -> u64 {
+        [self.dark, self.clarity, self.texture, self.mask_clarity, self.sharpen].iter().map(PlaneInfo::len).max().unwrap_or(0)
+    }
+
+    /// Identity of the uploaded planes and their places.
+    fn upload_key(&self) -> Vec<(u64, u32)> {
+        self.uploaded.iter().map(|(plane, info)| (plane.id(), info.offset)).collect()
+    }
+
+    fn offset_of(&self, plane: &MaskPlane) -> u32 {
+        self.uploaded.iter().find(|(known, _)| known.id() == plane.id()).expect("every mask plane is placed").1.offset
     }
 }
 
@@ -170,6 +198,69 @@ struct GpuParams {
     clarity_plane: PlaneInfo,
     texture_plane: PlaneInfo,
     sharpen_plane: PlaneInfo,
+    mask_clarity_plane: PlaneInfo,
+}
+
+/// `MaskInfo` in masks.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+struct GpuMaskInfo {
+    range: [u32; 4],
+    light: [f32; 4],
+    tone: [f32; 4],
+    extra: [f32; 4],
+}
+
+/// `MaskComponent` in masks.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+struct GpuMaskComponent {
+    head: [u32; 4],
+    p0: [f32; 4],
+    p1: [f32; 4],
+}
+
+const MAX_GPU_COMPONENTS: usize = MAX_MASKS * MAX_COMPONENTS;
+
+/// `Masks` in masks.wgsl: 13 KB, within the 16 KB every GPU offers for a uniform buffer.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuMasks {
+    header: [u32; 4],
+    aspect: [f32; 4],
+    masks: [GpuMaskInfo; MAX_MASKS],
+    components: [GpuMaskComponent; MAX_GPU_COMPONENTS],
+}
+
+impl GpuMasks {
+    fn new(p: &RenderParams, planes: &PlaneLayout) -> Box<Self> {
+        let mut out: Box<GpuMasks> = bytemuck::zeroed_box();
+        out.aspect = [p.mask_aspect[0] as f32, p.mask_aspect[1] as f32, 0.0, 0.0];
+        let mut next = 0;
+        // Validation keeps at most MAX_MASKS masks of MAX_COMPONENTS components.
+        for (slot, m) in out.masks.iter_mut().zip(&p.masks) {
+            let first = next;
+            for c in m.components.iter().take(MAX_GPU_COMPONENTS - first) {
+                let f32s = |v: [f64; 4]| v.map(|x| x as f32);
+                // Plane components have no p1: it carries the plane's size.
+                let (offset, p1) = match &c.plane {
+                    Some(plane) => (planes.offset_of(plane), [plane.width() as f32, plane.height() as f32, 0.0, 0.0]),
+                    None => (0, f32s(c.p1)),
+                };
+                out.components[next] = GpuMaskComponent { head: [c.kind as u32, c.mode as u32, c.invert as u32, offset], p0: f32s(c.p0), p1 };
+                next += 1;
+            }
+            let a = &m.adjust;
+            *slot = GpuMaskInfo {
+                range: [first as u32, (next - first) as u32, m.invert as u32, m.overlay as u32],
+                light: [a.wb_gains[0] as f32, a.wb_gains[1] as f32, a.wb_gains[2] as f32, a.exposure as f32],
+                tone: [a.contrast as f32, a.highlights as f32, a.shadows as f32, a.whites as f32],
+                extra: [a.blacks as f32, a.clarity as f32, a.saturation as f32, m.opacity as f32],
+            };
+        }
+        out.header = [p.masks.len().min(MAX_MASKS) as u32, 0, 0, 0];
+        out
+    }
 }
 
 impl GpuParams {
@@ -222,6 +313,7 @@ impl GpuParams {
             clarity_plane: planes.clarity,
             texture_plane: planes.texture,
             sharpen_plane: planes.sharpen,
+            mask_clarity_plane: planes.mask_clarity,
         }
     }
 }
@@ -305,6 +397,8 @@ pub struct GpuRenderer {
     max_binding: u64,
     source: Option<Source>,
     scratch: Scratch,
+    /// The mask planes in the planes buffer (see [`PlaneLayout::upload_key`]).
+    uploaded_planes: Vec<(u64, u32)>,
 }
 
 pub struct GpuOutput {
@@ -325,6 +419,7 @@ struct Frame<'a> {
     lut: wgpu::Buffer,
     tmp_planes: [&'a wgpu::Buffer; 2],
     planes: &'a wgpu::Buffer,
+    masks: wgpu::Buffer,
 }
 
 impl GpuRenderer {
@@ -374,7 +469,16 @@ impl GpuRenderer {
             blur: pipeline("blur"),
         };
         let max_binding = (adapter_limits.max_storage_buffer_binding_size as u64).min(adapter_limits.max_buffer_size);
-        Ok(GpuRenderer { device, queue, pipelines, adapter_info: adapter.get_info(), max_binding, source: None, scratch: Scratch::default() })
+        Ok(GpuRenderer {
+            device,
+            queue,
+            pipelines,
+            adapter_info: adapter.get_info(),
+            max_binding,
+            source: None,
+            scratch: Scratch::default(),
+            uploaded_planes: Vec::new(),
+        })
     }
 
     /// Name and backend of the GPU, e.g. "Apple M1 (Metal)".
@@ -432,12 +536,27 @@ impl GpuRenderer {
             ensure_buffer(d, slot, "image", image_size);
         }
         // Even unused, a binding needs a buffer: planes never drop below 16 bytes.
-        let plane_bytes = (layout.largest() * 4).max(16);
+        let plane_bytes = (layout.largest_blurred() * 4).max(16);
         for slot in &mut scratch.tmp_planes {
             ensure_buffer(d, slot, "plane", plane_bytes);
         }
-        ensure_buffer(d, &mut scratch.planes, "planes", (layout.len * 4).max(16));
+        let planes_bytes = (layout.len * 4).max(16);
+        if planes_bytes > self.max_binding {
+            return Err(GpuError::TooLarge { pixels: layout.len, max_pixels: self.max_binding / 4 });
+        }
+        if ensure_buffer(d, &mut scratch.planes, "planes", planes_bytes) {
+            self.uploaded_planes.clear();
+        }
         let scratch = &self.scratch;
+        let planes_buffer = scratch.planes.as_ref().expect("allocated above");
+        let upload_key = layout.upload_key();
+        if upload_key != self.uploaded_planes {
+            for (plane, info) in &layout.uploaded {
+                self.queue.write_buffer(planes_buffer, info.offset as u64 * 4, bytemuck::cast_slice(plane.data()));
+            }
+            self.uploaded_planes = upload_key;
+        }
+        let masks = GpuMasks::new(p, &layout);
         let images: Vec<&wgpu::Buffer> = scratch.images[..image_count].iter().map(|b| b.as_ref().expect("allocated above")).collect();
 
         debug_assert_eq!(p.tone_lut.len(), LUT_SIZE * 4);
@@ -453,7 +572,12 @@ impl GpuRenderer {
                 usage: wgpu::BufferUsages::STORAGE,
             }),
             tmp_planes: [scratch.tmp_planes[0].as_ref().expect("allocated above"), scratch.tmp_planes[1].as_ref().expect("allocated above")],
-            planes: scratch.planes.as_ref().expect("allocated above"),
+            planes: planes_buffer,
+            masks: d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("masks"),
+                contents: bytemuck::bytes_of(&*masks),
+                usage: wgpu::BufferUsages::UNIFORM,
+            }),
         };
         let rgba_size = pixels * 4;
         let float_size = if with_floats { pixels * 24 } else { 16 };
@@ -496,12 +620,15 @@ impl GpuRenderer {
                             self.reduced_plane(&mut pass, &frame, &self.pipelines.luma_downsample, input, layout.texture, blur_plan(p.texture_sigma).1);
                         }
                     }
+                    Stage::Masks => {
+                        self.reduced_plane(&mut pass, &frame, &self.pipelines.luma_downsample, input, layout.mask_clarity, blur_plan(p.clarity_sigma).1);
+                    }
                     Stage::Final => {
                         self.reduced_plane(&mut pass, &frame, &self.pipelines.luma_downsample, input, layout.sharpen, blur_plan(p.sharpen_sigma).1);
                     }
                 }
                 let args = self.args_buffer(PassArgs::new([segment.first as u32, segment.last as u32, 0, 0]));
-                let common = [(binding::PARAMS, &frame.params), (binding::PASS_ARGS, &args), (binding::IMG_IN, input), (binding::LUT, &frame.lut), (binding::PLANES, frame.planes)];
+                let common = [(binding::PARAMS, &frame.params), (binding::PASS_ARGS, &args), (binding::IMG_IN, input), (binding::LUT, &frame.lut), (binding::PLANES, frame.planes), (binding::MASKS, &frame.masks)];
                 if k + 1 == segments.len() {
                     let b = [&common[..], &[(binding::OUT_RGBA8, &out_rgba), (binding::OUT_F32, &out_f32)]].concat();
                     self.dispatch(&mut pass, &self.pipelines.develop_to_output, &b, (w, h));
@@ -593,9 +720,12 @@ impl GpuRenderer {
 }
 
 /// Makes `slot` a storage buffer of at least `size` bytes, keeping the current one if it fits.
-fn ensure_buffer(device: &wgpu::Device, slot: &mut Option<wgpu::Buffer>, label: &str, size: u64) {
+/// Returns whether it made a new one.
+fn ensure_buffer(device: &wgpu::Device, slot: &mut Option<wgpu::Buffer>, label: &str, size: u64) -> bool {
     if slot.as_ref().is_some_and(|b| b.size() >= size) {
-        return;
+        return false;
     }
-    *slot = Some(device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false }));
+    let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+    *slot = Some(device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false }));
+    true
 }

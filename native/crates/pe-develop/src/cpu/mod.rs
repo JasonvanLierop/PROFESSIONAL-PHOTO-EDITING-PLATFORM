@@ -1,9 +1,9 @@
 //! CPU reference renderer: the specification the GPU renderer must match. Port of
 //! `src/modules/develop/pipeline/cpuRenderer.ts` and `pixelOps.ts`: geometry resampling (crop,
 //! perspective, lens corrections), linear stage (white balance, exposure, calibration), noise
-//! reduction, tone (dehaze, tone LUT), colour stage (clarity, texture, colour adjustments), final
-//! stage (sharpening, vignette, grain) and the output transform. See pipeline.rs for how the blur
-//! passes split the per-pixel stages.
+//! reduction, tone (dehaze, tone LUT), colour stage (clarity, texture, colour adjustments), masks
+//! (local adjustments), final stage (sharpening, vignette, grain) and the output transform. See
+//! pipeline.rs for how the blur passes split the per-pixel stages.
 //!
 //! Like the TypeScript renderer, every stage stores its result as f32 (the TS pipeline keeps
 //! images in Float32Arrays between passes), so both give the same values.
@@ -13,6 +13,7 @@ pub mod dehaze;
 pub mod filters;
 mod final_stage;
 mod geometry;
+pub mod masks;
 mod noise;
 mod noise_reduction;
 mod point_color;
@@ -28,6 +29,7 @@ use crate::{f32r, LinearImage};
 use dehaze::{dark_channel, dehaze, estimate_atmosphere, stats_proxy, NO_ATMOSPHERE, STATS_PROXY_SIZE};
 use filters::{blurred_luma, ReducedPlane};
 use geometry::resampler;
+use masks::masks_stage;
 use noise_reduction::noise_reduction;
 
 /// Encoded working-space RGB between two passes, 3 floats per pixel, row-major.
@@ -116,6 +118,8 @@ struct BlurPlanes {
     clarity: Option<ReducedPlane>,
     texture: Option<ReducedPlane>,
     sharpen: Option<ReducedPlane>,
+    /// Blurred luma of the colour-stage image, for masks with Clarity.
+    mask_clarity: Option<ReducedPlane>,
 }
 
 /// Value of an optional plane at pixel (x, y); 0 when the pass is off (the stage ignores it).
@@ -135,6 +139,9 @@ fn render_segment_pixel(input: [f64; 3], segment: Segment, x: u32, y: u32, p: &R
     }
     if segment.contains(Stage::Color) {
         c = color_stage(c, plane_at(&planes.clarity, x, y), plane_at(&planes.texture, x, y), p).map(f32r);
+    }
+    if segment.contains(Stage::Masks) && !p.masks.is_empty() {
+        c = masks_stage(c, x, y, plane_at(&planes.mask_clarity, x, y), p).map(f32r);
     }
     if segment.contains(Stage::Final) {
         let edge = match &planes.sharpen {
@@ -166,6 +173,7 @@ pub fn render_cpu(src: &LinearImage, p: &RenderParams, output_space: ColorSpace)
         clarity: None,
         texture: None,
         sharpen: None,
+        mask_clarity: None,
     };
     let to_output = conversion_matrix(ColorSpace::Rec2020, output_space);
     let segments = p.segments();
@@ -189,6 +197,7 @@ pub fn render_cpu(src: &LinearImage, p: &RenderParams, output_space: ColorSpace)
                     planes.clarity = (p.clarity != 0.0).then(|| blurred_luma(img, p.clarity_sigma));
                     planes.texture = (p.texture != 0.0).then(|| blurred_luma(img, p.texture_sigma));
                 }
+                Stage::Masks => planes.mask_clarity = Some(blurred_luma(img, p.clarity_sigma)),
                 Stage::Final => planes.sharpen = Some(blurred_luma(img, p.sharpen_sigma)),
             }
         }

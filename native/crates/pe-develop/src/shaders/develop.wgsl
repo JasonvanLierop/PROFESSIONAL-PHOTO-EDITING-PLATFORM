@@ -7,7 +7,8 @@
 // (geometry.wgsl); the other passes read the image of the pass before, at the output size.
 //
 // Entry points (one compute pipeline each, see pipeline.rs for the pass order):
-//   develop_to_image / develop_to_output  per-pixel stages pass_args.mode.x ..= pass_args.mode.y (this file)
+//   develop_to_image / develop_to_output  per-pixel stages pass_args.mode.x ..= pass_args.mode.y (this file;
+//                                         masks stage in masks.wgsl)
 //   noise_reduction                       noise_reduction.wgsl
 //   dark_downsample                       dehaze.wgsl
 //   luma_downsample, blur                 filters.wgsl
@@ -80,11 +81,13 @@ struct Params {
     clarity_plane: PlaneInfo,
     texture_plane: PlaneInfo,
     sharpen_plane: PlaneInfo,
+    // Blurred luma of the colour-stage image for masks with Clarity (zero when unused).
+    mask_clarity_plane: PlaneInfo,
 };
 
 // Per-dispatch arguments, filled by PassArgs in gpu.rs.
 struct PassArgs {
-    // develop: x first stage, y last stage (0 linear, 1 tone, 2 colour, 3 final).
+    // develop: x first stage, y last stage (0 linear, 1 tone, 2 colour, 3 masks, 4 final).
     // Downsample: x block factor. Blur: x kernel radius, y 1 for the vertical direction.
     mode: vec4<u32>,
     // Plane passes: x input offset, y output offset (in floats), z plane width, w plane height.
@@ -105,7 +108,8 @@ struct PassArgs {
 @group(0) @binding(5) var<storage, read_write> out_f32: array<f32>;
 // Encoded result of a pass that is not the last one.
 @group(0) @binding(6) var<storage, read_write> img_out: array<vec4<f32>>;
-// The blurred planes the stages read (dark channel, clarity, texture, sharpening).
+// The planes the stages read: mask planes uploaded from the CPU (brush, AI selections), then the
+// blurred planes (dark channel, clarity, texture, mask clarity, sharpening).
 @group(0) @binding(7) var<storage, read> planes: array<f32>;
 // Plane passes: input and output plane.
 @group(0) @binding(8) var<storage, read> plane_in: array<f32>;
@@ -150,6 +154,7 @@ fn develop_pixel(pixel: vec2<u32>, i: u32) -> vec3<f32> {
             case 0u: { c = linear_stage(c); }
             case 1u: { c = tone_stage(c, pixel); }
             case 2u: { c = color_stage(c, pixel); }
+            case 3u: { c = masks_stage(c, pixel); }
             default: { c = final_stage(c, pixel); }
         }
     }

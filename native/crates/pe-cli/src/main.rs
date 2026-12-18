@@ -24,6 +24,7 @@ use std::time::Instant;
 use pe_develop::color::ColorSpace;
 use pe_develop::cpu::render_cpu;
 use pe_develop::gpu::GpuRenderer;
+use pe_develop::masks::AiPlanes;
 use pe_develop::params::{build_render_params, RenderContext};
 use pe_develop::settings::{unsupported_settings, DevelopSettings};
 use pe_develop::LinearImage;
@@ -133,7 +134,8 @@ fn parse_value(a: &mut Args, flag: &str, value: &str) -> Result<(), String> {
             let json = read_json(value)?;
             // Accept a bare settings object or an edit document with a `settings` field.
             let json = json.get("settings").cloned().unwrap_or(json);
-            let unsupported = unsupported_settings(&json);
+            // No AI selection planes here: masks that need one are reported.
+            let unsupported = unsupported_settings(&json, &AiPlanes::default());
             if !unsupported.is_empty() {
                 eprintln!("warning: not rendered by this port yet: {}", unsupported.join(", "));
             }
