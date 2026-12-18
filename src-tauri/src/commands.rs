@@ -2,8 +2,8 @@
 //!
 //! The page sends the photo's bytes, never a path: it already holds the file the user picked or
 //! dropped, so the app needs no file-system access at all and the page cannot make it read
-//! anything else. Every window has its own [`Session`]. Decoding and rendering run on Tauri's
-//! blocking thread pool, not on the main thread. Pixels go back as raw bytes
+//! anything else. Every window has its own [`Session`]. Decoding, rendering and exporting run on
+//! Tauri's blocking thread pool, not on the main thread. Pixels and files go back as raw bytes
 //! (`tauri::ipc::Response`), not as JSON arrays.
 
 use std::collections::HashMap;
@@ -11,11 +11,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pe_develop::settings::DevelopSettings;
 use serde::Serialize;
+use serde_json::Value;
 use tauri::http::HeaderMap;
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::{State, Webview};
 
 use crate::engine::{OpenedPhoto, PhotoKind, Session};
+use crate::export::{self, ExportRequest};
 
 /// Header of `open_photo`: "raw" or "image".
 const KIND_HEADER: &str = "x-photo-kind";
@@ -43,16 +45,21 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Runs `work` on Tauri's blocking thread pool, off the main thread. A panic in the engine
+/// (pe-raw already turns decoder panics into errors) fails only this call: the pool catches it.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work).await.map_err(|e| format!("the photo engine failed: {e}"))?
+}
+
 /// Runs `work` on the session of the calling window, off the main thread.
 async fn with_session<T: Send + 'static>(engines: &Engines, webview: &Webview, work: impl FnOnce(&mut Session) -> Result<T, String> + Send + 'static) -> Result<T, String> {
     run_blocking(engines.session(webview.label()), work).await
 }
 
-/// Runs `work` on Tauri's blocking thread pool. A panic in the engine (pe-raw already turns
-/// decoder panics into errors) fails only this call: the pool catches it, and `lock` lets the
-/// next call use the session again.
+/// Runs `work` on `session` with [`blocking`]; after a panic, `lock` lets the next call use the
+/// session again.
 async fn run_blocking<T: Send + 'static>(session: Arc<Mutex<Session>>, work: impl FnOnce(&mut Session) -> Result<T, String> + Send + 'static) -> Result<T, String> {
-    tauri::async_runtime::spawn_blocking(move || work(&mut lock(&session))).await.map_err(|e| format!("the photo engine failed: {e}"))?
+    blocking(move || work(&mut lock(&session))).await
 }
 
 /// The photo kind and preview size from `open_photo`'s headers.
@@ -88,6 +95,36 @@ pub async fn preview_pixels(webview: Webview, engines: State<'_, Engines>) -> Re
 #[tauri::command]
 pub async fn render_preview(settings: DevelopSettings, webview: Webview, engines: State<'_, Engines>) -> Result<Response, String> {
     with_session(&engines, &webview, move |session| session.render(&settings).map(|frame| Response::new(frame.rgba))).await
+}
+
+/// Checks an export's settings (the page's `DevelopSettings`, `ExportSettings` and the photo's
+/// `PhotoMetadata`) and keeps them for this window's next `export_photo`. Returns the settings
+/// the Rust export cannot do yet; then nothing is kept and the page exports in the browser.
+#[tauri::command]
+pub async fn prepare_export(develop: Value, export: Value, metadata: Value, webview: Webview, engines: State<'_, Engines>) -> Result<Vec<String>, String> {
+    let request = ExportRequest::parse(develop, export, metadata);
+    with_session(&engines, &webview, move |session| {
+        let (pending, unsupported) = match request {
+            Ok(request) => (Some(request), Vec::new()),
+            Err(unsupported) => (None, unsupported),
+        };
+        session.pending_export = pending;
+        Ok(unsupported)
+    })
+    .await
+}
+
+/// Exports a photo with the settings `prepare_export` kept: the photo's bytes as the raw request
+/// body, with `open_photo`'s headers (`x-max-size`: the long side to decode at). Returns the
+/// encoded file. The window's open photo is not touched.
+#[tauri::command]
+pub async fn export_photo(request: Request<'_>, webview: Webview, engines: State<'_, Engines>) -> Result<Response, String> {
+    let InvokeBody::Raw(bytes) = request.body() else { return Err("export_photo expects the photo's bytes as the request body".into()) };
+    let (kind, max_size) = parse_open_headers(request.headers())?;
+    let settings = with_session(&engines, &webview, |session| session.pending_export.take().ok_or_else(|| "export_photo needs prepare_export first".to_string())).await?;
+    let bytes = bytes.clone();
+    // Seconds of work that do not need the session: it stays free for the window's preview.
+    blocking(move || export::export_photo(&bytes, kind, max_size, &settings)).await.map(Response::new)
 }
 
 #[derive(Serialize)]

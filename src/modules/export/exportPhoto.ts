@@ -1,11 +1,12 @@
 import { applyNamingTemplate } from "@/lib/naming";
+import { nativeEngine } from "@/lib/nativeEngine";
 import type { Photo } from "@/modules/catalog/types";
 import type { DevelopSettings } from "@/modules/develop/settings";
 import { withJpegMetadata, withWebpMetadata, encodePng, encodeTiff, type EmbeddedMetadata } from "./containers";
 import { iccProfile } from "./icc";
 import { exifIfd, xmpPacket } from "./metadata";
 import { toOutputSamples } from "./output";
-import { renderForExport } from "./render";
+import { exportSourceSize, renderForExport } from "./render";
 import { EXPORT_FORMATS, effectiveBitDepth, type ExportSettings } from "./settings";
 import { renderWatermark } from "./watermark";
 
@@ -17,7 +18,8 @@ export interface ExportedFile {
   blob: Blob;
   width?: number;
   height?: number;
-  renderer?: "webgl" | "cpu";
+  /** "native": rendered and encoded by the installable app's Rust engine. */
+  renderer?: "webgl" | "cpu" | "native";
 }
 
 /** File name (with extension) for a photo under an export naming template. */
@@ -63,6 +65,19 @@ async function encodeWithCanvas(samples: Uint8Array, width: number, height: numb
   return new Uint8Array(await blob.arrayBuffer());
 }
 
+/**
+ * The file made by the installable app's Rust engine, which decodes RAW photos there too (see
+ * decodeForDevelop), or null to export in the browser: outside the app, for other photos, or
+ * when the engine cannot do every setting yet.
+ */
+async function exportNatively(photo: Photo, original: Blob, develop: DevelopSettings, s: ExportSettings): Promise<Uint8Array<ArrayBuffer> | null> {
+  const native = nativeEngine();
+  if (!native || photo.kind !== "raw") return null;
+  const bytes = new Uint8Array(await original.arrayBuffer());
+  const maxSize = exportSourceSize(photo, develop, s.resize);
+  return native.exportPhoto(bytes, { raw: true, maxSize }, { develop, export: s, metadata: photo.metadata });
+}
+
 /** Renders and encodes one photo. */
 export async function exportPhoto(
   photo: Photo,
@@ -74,6 +89,11 @@ export async function exportPhoto(
 ): Promise<ExportedFile> {
   const name = exportFileName(photo, s, sequence);
   if (s.format === "original") return { name, blob: original };
+  const format = EXPORT_FORMATS[s.format];
+
+  const native = await exportNatively(photo, original, develop, s);
+  options.signal?.throwIfAborted();
+  if (native) return { name, blob: new Blob([native], { type: format.mimeType }), renderer: "native" };
 
   const { image, transparent, renderer } = await renderForExport(photo, original, develop, s.resize, options);
   const { width, height } = image;
@@ -93,7 +113,6 @@ export async function exportPhoto(
     exif: exifIfd({ metadata: photo.metadata, width, height, software: EXPORT_SOFTWARE, isSrgb: s.colorSpace === "srgb" }, s.metadata),
     xmp: xmpPacket(photo.metadata, s.metadata),
   };
-  const format = EXPORT_FORMATS[s.format];
   let bytes: Uint8Array;
   switch (s.format) {
     case "jpeg":

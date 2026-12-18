@@ -224,7 +224,8 @@ fn run(mut a: Args) -> Result<(), String> {
         }
         size = Some(target);
     }
-    // Auto white balance and auto CA measure the photo as Develop sees it (see auto.rs).
+    // Auto white balance and auto CA measure the photo as Develop sees it (see auto.rs): as
+    // decoded, before it is downscaled (pe_export::render would measure the smaller copy).
     let mut auto = AutoAnalysis::default();
     auto.measure_for(&a.settings, &full);
     let t = Instant::now();
@@ -243,7 +244,7 @@ fn run(mut a: Args) -> Result<(), String> {
         return bench(&image, &a, &ctx);
     };
 
-    let encoded = render(&image, &a, &ctx)?;
+    let encoded = render(&image, &a, &ctx);
     drop(image);
     let size = match size {
         Some(size) => size,
@@ -267,30 +268,15 @@ fn run(mut a: Args) -> Result<(), String> {
     Ok(())
 }
 
-/// Develops the image; returns the encoded working-space RGB the export starts from.
-fn render(image: &LinearImage, a: &Args, ctx: &RenderContext) -> Result<RgbF32, String> {
-    let t = Instant::now();
-    let params = build_render_params(&a.settings, ctx);
-    let params_ms = ms(t);
-    // The output has the crop's size, not the source's.
-    let (width, height) = params.output_size();
-    if !a.cpu {
-        // The GPU path is preferred; a GPU that is missing or too small falls back to the CPU.
-        let gpu = GpuRenderer::new().map_err(|e| e.to_string()).and_then(|mut gpu| {
-            gpu.set_source(image).map_err(|e| e.to_string())?;
-            let out = gpu.render(&params, ColorSpace::Srgb, true).map_err(|e| e.to_string())?;
-            println!("GPU {}: render {:.1} ms + read-back {:.1} ms (+ params {params_ms:.1} ms)", gpu.adapter_name(), out.timings.compute_ms, out.timings.readback_ms);
-            Ok(out.encoded)
-        });
-        match gpu {
-            Ok(data) => return Ok(RgbF32 { width, height, data }),
-            Err(e) => eprintln!("GPU render failed ({e}); rendering on the CPU"),
-        }
+/// Develops the image (GPU, or CPU with --cpu or when the GPU cannot); returns the encoded
+/// working-space RGB the export starts from.
+fn render(image: &LinearImage, a: &Args, ctx: &RenderContext) -> RgbF32 {
+    let out = pe_export::render::render(image, ctx, &a.settings, !a.cpu);
+    if let Some(problem) = &out.gpu_problem {
+        eprintln!("GPU render failed ({problem}); rendered on the CPU");
     }
-    let t = Instant::now();
-    let out = render_cpu(image, &params, ColorSpace::Srgb);
-    println!("CPU render {:.1} ms (+ params {params_ms:.1} ms)", ms(t));
-    Ok(RgbF32 { width, height, data: out.encoded })
+    println!("render on {}: {:.1} ms incl. read-back", out.renderer, out.render_ms);
+    out.encoded
 }
 
 fn metadata(a: &Args, info: &PhotoInfo) -> PhotoMetadata {

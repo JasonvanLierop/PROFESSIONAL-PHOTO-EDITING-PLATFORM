@@ -1,9 +1,10 @@
 //! Export of developed photos: the Rust port of `src/modules/export` (web app).
 //!
-//! Input is the renderer's encoded working-space RGB (pe-develop's `encoded` output). The
-//! export undoes the sRGB curve, resizes in linear light (Lanczos-3), converts to the output
-//! colour space, sharpens for the screen if asked, quantises to 8 or 16 bits and encodes JPEG,
-//! WebP, PNG or TIFF with the ICC profile, EXIF and XMP embedded.
+//! Input is the renderer's encoded working-space RGB (pe-develop's `encoded` output, made by
+//! [`render::render`] on the GPU or CPU). The export undoes the sRGB curve, resizes in linear
+//! light (Lanczos-3), converts to the output colour space, sharpens for the screen if asked,
+//! quantises to 8 or 16 bits and encodes JPEG, WebP, PNG or TIFF with the ICC profile, EXIF and
+//! XMP embedded.
 //!
 //! Not ported yet: watermarks (refused when enabled) and transparency (the Rust renderer has no
 //! background removal, so images are opaque).
@@ -13,6 +14,7 @@ pub mod icc;
 pub mod metadata;
 pub mod naming;
 pub mod output;
+pub mod render;
 pub mod resize;
 pub mod save;
 pub mod settings;

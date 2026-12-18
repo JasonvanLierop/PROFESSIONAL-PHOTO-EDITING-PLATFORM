@@ -13,4 +13,4 @@ export { RENAME_TEMPLATES, planRename } from "./rename";
 export { addPhoto, getEdit, getOriginal, getPresetFile, getPreviews, getValue, putEdit, putPreviews, savePreset, setValue, updateValue } from "./repository";
 export * as repository from "./repository";
 export { developsAsRaw } from "./types";
-export type { Album, ColorLabel, Photo, PickFlag, SmartField, SmartRule } from "./types";
+export type { Album, ColorLabel, Photo, PhotoMetadata, PickFlag, SmartField, SmartRule } from "./types";

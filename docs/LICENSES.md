@@ -23,13 +23,13 @@
 
 | Component | Licence | Use |
 | --------- | ------- | --- |
-| LibRaw 0.23.0-Snapshot202611 (vendored in `native/crates/libraw-sys/vendor/LibRaw`, compiled into the binary) | LGPL-2.1 or CDDL-1.0; used under **CDDL-1.0** because it is linked statically. The unmodified source and its licence texts (`COPYRIGHT`, `LICENSE.CDDL`, `LICENSE.LGPL`) sit in that folder; ship them (or a link to them) with every build | RAW decoding |
+| LibRaw 0.23.0-Snapshot202611 (vendored in `native/crates/libraw-sys/vendor/LibRaw`, compiled into the binary) | LGPL-2.1 or CDDL-1.0; used under **CDDL-1.0** because it is linked statically. The unmodified source and its licence texts (`COPYRIGHT`, `LICENSE.CDDL`, `LICENSE.LGPL`) sit in that folder; ship them (or a link to them) with every build; the app's About dialog names the licence and where the source is | RAW decoding |
 | libraw-sys (`native/crates/libraw-sys`) | Ours (project licence); contains no LibRaw code beyond calls to its API | Builds LibRaw with `cc`, minimal hand-written bindings |
 | wgpu, bytemuck, pollster, serde, serde_json, image | MIT or Apache-2.0 | GPU renderer, data, image decoding |
 | UniFFI | MPL-2.0 (file-level copyleft: unmodified use is fine) | Swift/Kotlin bindings |
 | fast_image_resize 6.2, png 0.18, image-webp 0.2 | MIT or Apache-2.0 (crates.io, checked 2026-12) | Export (`pe-export`): Lanczos resize, PNG and WebP encoding |
 | tiff 0.11 | MIT | Export: TIFF encoding, EXIF blocks |
-| jpeg-encoder 0.7 | (MIT or Apache-2.0) and IJG for the parts derived from libjpeg (its `LICENSE-IJG`): the app's licence page must say "this software is based in part on the work of the Independent JPEG Group" | Export: JPEG encoding |
+| jpeg-encoder 0.7 | (MIT or Apache-2.0) and IJG for the parts derived from libjpeg (its `LICENSE-IJG`): the app must say "this software is based in part on the work of the Independent JPEG Group"; its About dialog does (`src/components/shell/AboutButton.tsx`, installable app only) | Export: JPEG encoding |
 | moxcms 0.9 | BSD-3-Clause or Apache-2.0 | Export: ICC profiles (sRGB, Display P3, Adobe RGB compatible) |
 | kamadak-exif 0.6 (with mutate_once 0.1) | BSD-2-Clause | Tests only: reading back exported EXIF |
 | libfuzzer-sys 0.4 (with arbitrary 1.5) | libfuzzer-sys: (MIT or Apache-2.0) and NCSA for the bundled libFuzzer (LLVM); arbitrary: MIT or Apache-2.0 | Fuzzing only (`native/fuzz`, its own workspace): never part of a build that ships |

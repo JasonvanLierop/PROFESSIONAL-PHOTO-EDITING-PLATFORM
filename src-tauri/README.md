@@ -9,7 +9,7 @@ device, there is no server and nothing in it costs money.
 | ---- | -------- |
 | `tauri.conf.json` | App name, window, Content Security Policy, bundle settings |
 | `src/lib.rs` | The app: opens the window, gives workers their Content Security Policy |
-| `src/commands.rs`, `src/engine.rs` | The Rust photo engine's commands for the page (see below) |
+| `src/commands.rs`, `src/engine.rs`, `src/export.rs` | The Rust photo engine's commands for the page (see below) |
 | `capabilities/main.json` | The only permissions: the engine's commands, for the main window |
 | `icons/` | App icons, generated from `public/icon-512.png` with `npm run tauri -- icon public/icon-512.png` (also writes the Android icons in `gen/android`) |
 | `gen/android/` | Android Studio project, made by `tauri android init` (Tauri CLI 2.13.1) and committed |
@@ -50,7 +50,7 @@ to `ipc://localhost/<command>` (macOS, Linux, iOS) or `http://ipc.localhost/<com
 Android). Tauri does not add these itself; without them every call silently falls back to the
 slower `postMessage` channel, which cannot carry raw bytes.
 
-**Permissions.** The page may call the photo engine's four commands and nothing else: `build.rs`
+**Permissions.** The page may call the photo engine's six commands and nothing else: `build.rs`
 declares them, so Tauri generates an `allow-<command>` permission for each and refuses any command
 a capability does not grant (without that declaration, app commands would be open to every
 window). `capabilities/main.json` grants them to the `main` window; no core or plugin permission
@@ -63,13 +63,16 @@ Inside the app, RAW files are decoded by the Rust core (`native/crates`: `pe-raw
 0.23, `pe-develop`) instead of LibRaw compiled to WebAssembly. The page uses it through
 `src/lib/nativeEngine.ts`, which is `null` in a browser (and on Android, below), so the web build
 keeps its WebAssembly/WebGL path. Today it is wired into `decodeForDevelop`
-(`src/modules/import/decode.ts`): the RAW decode for Develop, export and Auto Tone.
+(`src/modules/import/decode.ts`), the RAW decode for Develop and Auto Tone, and into `exportPhoto`
+(`src/modules/export/exportPhoto.ts`), which exports RAW photos in Rust (below).
 
 | Command | In | Out |
 | ------- | -- | --- |
 | `open_photo` | the photo's bytes as the raw request body; headers `x-photo-kind: raw\|image`, optional `x-max-size` | JSON: full and preview size, camera, decode time |
 | `preview_pixels` | – | raw bytes: the preview, linear Rec.2020 RGB `u16` (LibRaw's output format) |
 | `render_preview` | `{ settings }`: the page's `DevelopSettings` JSON | raw bytes: RGBA8 sRGB at preview size, GPU (wgpu) or CPU |
+| `prepare_export` | `{ develop, export, metadata }`: the page's `DevelopSettings`, `ExportSettings` and the photo's `PhotoMetadata` | JSON: the settings the Rust export cannot do yet (empty: kept for `export_photo`) |
+| `export_photo` | the photo's bytes as the raw body, `open_photo`'s headers (`x-max-size`: the long side to decode at) | raw bytes: the encoded file (JPEG/PNG/TIFF/WebP with ICC profile, EXIF, XMP) |
 | `engine_info` | – | JSON: renderer (GPU name or "CPU"), why the GPU is not used, LibRaw version |
 
 - **Bytes, not paths.** The page already holds the file the user picked or dropped, so it sends
@@ -84,6 +87,18 @@ keeps its WebAssembly/WebGL path. Today it is wired into `decodeForDevelop`
 - `render_preview` renders what `pe-develop` supports so far (light, colour, curves, mixer,
   grading, vignette, grain, profiles; no crop, detail or masks yet), so the Develop view still
   renders with WebGL. It moves to Rust as those stages are ported (`native/PROGRESS.md`, M3).
+- **Export in Rust** (`src/export.rs`): the photo is decoded at the size the export needs (the page
+  chooses it as for its own export: full size, or twice the target when downsizing), developed
+  with `pe_export::render` (GPU, CPU when the GPU is missing or too small; a size the GPU refused
+  once is not tried again) and encoded with `pe-export`; only the finished file goes back, and the
+  page saves it as before (download or folder). It runs outside the window's session, so the open
+  photo stays as it is. Auto white balance and auto CA are measured on the photo as decoded,
+  before it is downscaled, as Develop measures its decode. Settings it cannot do yet (watermark,
+  AI masks, retouch, background) are named by `prepare_export` before the photo is sent, and the
+  page then exports in the browser: no setting is dropped. Non-RAW photos keep the
+  browser export, as they keep the browser decoder. Known difference: Dehaze measures its haze
+  from the export's source instead of Develop's preview (the browser export decodes a second time
+  for that), which can shift a strong Dehaze slightly.
 - Android: Tauri cannot pass raw request bodies there yet, so the adapter is off on Android and
   the WebAssembly decoder is used.
 
@@ -100,8 +115,14 @@ Without the RAW samples (`npm run fixtures`) the RAW test in `src/engine.rs` pri
 test prints these): Develop decode (half size, 1409 × 938) 0.9 s through the engine vs 1.0–1.2 s
 with WebAssembly; one rendered frame incl. transfer ≈ 80–100 ms, like WebGL on llvmpipe. The full-
 resolution decode (export) is slower through the engine, 5.5 s vs 3.3 s: LibRaw itself takes 2.2 s,
-but WebKitGTK's IPC moves only ~55 MB/s, and 21 MP of 16-bit RGB are 127 MB. Large images should
-stay in Rust (export in Rust, T8) rather than cross the IPC.
+but WebKitGTK's IPC moves only ~55 MB/s, and 21 MP of 16-bit RGB are 127 MB. That is why exports
+stay in Rust. A JPEG export with the RAW defaults (sharpening, colour noise reduction), measured
+while other builds kept the load at 8–11: full size 22 s in Rust (decode 3.8 s, render 16 s,
+encode 2.0 s) vs 35 s through the browser; Web 2048 px 7.4 s (decode 4.2 s, render 2.0 s on the GPU,
+encode 0.5 s) vs 9.8 s. At full size llvmpipe refuses the 21 MP source (its 128 MiB storage-buffer
+limit holds 8.4 MP), so that render runs on the CPU, mostly for the colour noise reduction; a tiled
+GPU render would remove that. The files match (mean difference 0.6–1.1 of 255 at quarter size);
+the Rust JPEG is larger at quality ≥ 90 because `jpeg-encoder` keeps full-resolution colour (4:4:4).
 
 ## Every platform: what you need
 

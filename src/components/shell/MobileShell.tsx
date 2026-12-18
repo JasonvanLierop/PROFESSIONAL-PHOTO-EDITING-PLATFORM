@@ -17,6 +17,7 @@ import { PresetPanel } from "../presets/PresetPanel";
 import { IconButton } from "../ui/Button";
 import { CloudButton } from "../cloud/CloudButton";
 import { SectionScope } from "../ui/Section";
+import { AboutButton } from "./AboutButton";
 import { exportSelection } from "./photoActions";
 import { Icon, type IconName } from "../ui/Icon";
 import type { ShellProps } from "./AppShell";
@@ -83,6 +84,7 @@ export function MobileShell({ photos, stackSizes, onOpen, onImport, onStep }: Sh
               <IconButton icon="export" label="Export" disabled={!activeId} onClick={exportSelection} />
               <IconButton icon="wand" label="Workflows" onClick={() => useWorkflows.getState().openDialog()} />
               <CloudButton />
+              <AboutButton />
             </>
           )}
         </header>
