@@ -1,4 +1,11 @@
-@import "tailwindcss";
+/*
+ * Scan only src/ for class names. Without source(), Tailwind scans the whole repository, and its
+ * Turbopack loader then registers whole top-level folders (native/, src-tauri/, .claude/) as build
+ * dependencies: Turbopack reads every file in them, gitignored ones included, such as the Rust
+ * build output (native/target, src-tauri/target) and agent worktrees (.claude/worktrees): with
+ * those present, `next build` grew past 12 GB and was killed.
+ */
+@import "tailwindcss" source("..");
 
 /*
  * Design system — professional dark interface.

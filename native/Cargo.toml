@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/libraw-sys", "crates/pe-develop", "crates/pe-raw", "crates/pe-ffi", "crates/pe-cli"]
+members = ["crates/libraw-sys", "crates/pe-develop", "crates/pe-raw", "crates/pe-ffi", "crates/pe-cli", "crates/pe-export"]
 
 [workspace.package]
 edition = "2021"

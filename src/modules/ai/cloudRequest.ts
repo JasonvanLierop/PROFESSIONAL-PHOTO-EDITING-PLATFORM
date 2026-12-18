@@ -1,15 +1,14 @@
 import Anthropic from "@anthropic-ai/sdk";
-import { isLocalBuild } from "@/lib/buildTarget";
 import { CLOUD_AI_MODEL, CloudAiError, cloudAiReady, INSTRUCTION, parseSuggestion, SUGGESTION_SCHEMA, type CloudAiSettings, type MetadataSuggestion } from "./cloud";
 
 /**
  * The cloud AI request (see cloud.ts). Kept apart because it loads the Anthropic API client:
- * the app imports this module only when the user asks for suggestions.
+ * the app imports this module only when the user asks for suggestions (suggestMetadata), and
+ * never in the installable app.
  */
 
 /** Asks Claude for suggestions for one photo (`jpeg`: base64 JPEG data, at most CLOUD_IMAGE_SIZE px). */
 export async function requestSuggestion(jpeg: string, settings: CloudAiSettings, signal?: AbortSignal): Promise<MetadataSuggestion> {
-  if (isLocalBuild()) throw new CloudAiError("This app works on this device only: cloud AI is not available.");
   if (!cloudAiReady(settings)) throw new CloudAiError("Save an API key and agree to what is sent first.");
   // The key is the user's own and stays in their browser; requests go straight to the API.
   // The API itself, whatever the environment says (no proxy or other base URL from it).

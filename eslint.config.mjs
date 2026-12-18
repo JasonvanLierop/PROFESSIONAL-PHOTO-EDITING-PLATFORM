@@ -24,9 +24,12 @@ const eslintConfig = defineConfig([
     "next-env.d.ts",
     // Third-party runtime files copied by scripts/copy-vendor.mjs.
     "public/vendor/**",
-    // Rust build output and generated files of the Tauri app.
+    // Rust build output (gigabytes, no JavaScript) and generated files of the Tauri app.
+    "native/target/**",
     "src-tauri/target/**",
     "src-tauri/gen/**",
+    // Agent worktrees: full copies of the repository, linted in their own checkout.
+    ".claude/**",
   ]),
 ]);
 

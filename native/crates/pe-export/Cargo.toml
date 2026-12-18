@@ -1,0 +1,23 @@
+[package]
+name = "pe-export"
+description = "Export: resize, output colour space, sharpening and encoding to JPEG/PNG/TIFF/WebP with ICC profile and metadata"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pe-develop = { path = "../pe-develop" }
+serde.workspace = true
+bytemuck.workspace = true
+fast_image_resize = "6.2"
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+image-webp = "0.2.5"
+png = "0.18.1"
+tiff = { version = "0.11.3", default-features = false, features = ["deflate"] }
+moxcms = { version = "0.9.3", default-features = false }
+
+[dev-dependencies]
+serde_json.workspace = true
+image = { workspace = true, features = ["webp"] }
+kamadak-exif = "0.6.2"

@@ -50,6 +50,8 @@ const fetchWithTimeout: typeof fetch = (input, init) => {
 
 /** The app's Supabase client (one per page; it keeps the sign-in in local storage). */
 export function cloudClient(): SupabaseClient | null {
+  // Never in the installable app, which then leaves the Supabase library out (see isLocalBuild).
+  if (process.env.NEXT_PUBLIC_BUILD_TARGET === "local") return null;
   const config = cloudConfig();
   if (!config) return null;
   client ??= createClient(config.url, config.anonKey, {

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SYNCED_SETTING_KEYS } from "@/modules/sync/tables";
-import { CLOUD_AI_KEY, CLOUD_AI_MODEL, CloudAiError, cloudAiReady, parseSuggestion, readCloudAiSettings, SUGGESTION_SCHEMA } from "./cloud";
+import { CLOUD_AI_KEY, CLOUD_AI_MODEL, CloudAiError, cloudAiReady, parseSuggestion, readCloudAiSettings, suggestMetadata, SUGGESTION_SCHEMA } from "./cloud";
 import { requestSuggestion } from "./cloudRequest";
 
 const READY = { apiKey: "sk-ant-test", consentedAt: 1 };
@@ -95,7 +95,7 @@ describe("requesting suggestions", () => {
   it("sends nothing in the local-only app, even with a key and the agreement", async () => {
     vi.stubEnv("NEXT_PUBLIC_BUILD_TARGET", "local");
     const requests = stubFetch(200, message("{}"));
-    await expect(requestSuggestion("AAAA", READY)).rejects.toThrow("cloud AI is not available");
+    await expect(suggestMetadata("AAAA", READY)).rejects.toThrow("cloud AI is not available");
     expect(requests).toHaveLength(0);
   });
 

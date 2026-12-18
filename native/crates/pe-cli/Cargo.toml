@@ -1,6 +1,6 @@
 [package]
 name = "pe-cli"
-description = "Command-line tool: develop a photo to PNG and measure the pipeline"
+description = "Command-line tool: develop and export a photo, and measure the pipeline"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -13,5 +13,6 @@ path = "src/main.rs"
 [dependencies]
 pe-develop = { path = "../pe-develop" }
 pe-raw = { path = "../pe-raw" }
-image.workspace = true
+pe-export = { path = "../pe-export" }
+serde.workspace = true
 serde_json.workspace = true
