@@ -164,7 +164,7 @@ describe("creative looks", () => {
     for (const [x, y] of [[60, 50], [64, 50], [67, 50], [60, 58], [72, 50]]) {
       expect(Math.abs(grey(tiltPreview, x, y) - grey(tiltFull, x * 4 + 2, y * 4 + 2))).toBeLessThan(0.03);
     }
-  });
+  }, 20_000); // four CPU renders, two at 4× size
 
   it("are a settings group, validated in settings files and filled in for old edit documents", () => {
     expect(SETTINGS_GROUPS.some((g) => g.id === "creative")).toBe(true);
