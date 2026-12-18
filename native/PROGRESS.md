@@ -9,7 +9,7 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 | Milestone | Meaning | State |
 |-----------|---------|-------|
 | A | Proof of concept: Rust core (decode + develop CPU/GPU) + Swift shell | done on macOS CI (Intel runner, Metal); a run on the owner's own Mac is still to come |
-| M1 | Usable everywhere: Tauri 2 shell with the existing UI, local-only build, all 4 platforms | in progress |
+| M1 | Usable everywhere: Tauri 2 shell with the existing UI, local-only build, all 4 platforms | all 4 build in free CI (Windows, Android, macOS universal, iPhone unsigned); run on the owner's devices still to come |
 | M2 | Rust engine inside the app: RAW decode, render, export through the Rust core | todo |
 | M3 | Full develop pipeline in Rust (all panels, masks, healing) with golden tests | in progress |
 | M4 | Catalogue in SQLite + sidecars, originals stay where they are | todo |
@@ -46,7 +46,7 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 | T26 | Retouch (heal/clone) and background (subject keep/replace/blur) in Rust | M3/M5 | agent | todo |
 | T17 | Expose the new develop settings (detail, effects, colour, grading, …) through pe-ffi `Adjustments`, or better: accept the DevelopSettings JSON like pe-cli | M2 | agent | todo |
 | T18 | Faster GPU blurs: workgroup shared memory, separable passes, half-precision intermediates; target < 16 ms per 2560 px frame on a real GPU | G2 | agent | todo |
-| T16 | After the first app-apple run, commit the generated `src-tauri/gen/apple`; drop the unneeded Android `INTERNET` permission if the local app works without it | M1 | boss | todo |
+| T16 | After the first app-apple run, commit the generated `src-tauri/gen/apple`; drop the unneeded Android `INTERNET` permission if the local app works without it | M1 | boss | todo: CI regenerates the project each run; artefact downloads are blocked in this environment (blob storage host), so the owner or a Mac session commits it |
 | T14 | Cloud libraries (Supabase, Anthropic) out of the local bundle; CI guard in app-linux | M1 | agent | done: local JS −31 % (2.26 → 1.56 MB); web build unchanged |
 | T15 | zlib in libraw-sys (deflate/HDR-merge DNGs) | M2 | agent | todo |
 | T28 | Tiled GPU render in pe-develop for sources above the device's buffer limit (full-size export and 100 % zoom on the GPU everywhere; T27 found llvmpipe falls back to a 16 s CPU render) | M2 | agent | in progress |
