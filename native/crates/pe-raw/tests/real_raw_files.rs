@@ -46,7 +46,7 @@ fn half_size_halves_the_image() {
     let Some(dir) = fixtures() else { return };
     let path = dir.join("canon-5d-mark-ii.cr2");
     let full = open_file(&path, OpenOptions::default()).unwrap();
-    let half = open_file(&path, OpenOptions { half_size: true }).unwrap();
+    let half = open_file(&path, OpenOptions { half_size: true, ..OpenOptions::default() }).unwrap();
     assert_eq!(half.image.width, full.image.width.div_ceil(2));
     assert!(half.decode_ms < full.decode_ms);
 }
