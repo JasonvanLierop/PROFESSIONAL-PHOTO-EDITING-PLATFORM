@@ -244,6 +244,127 @@ pub struct Effects {
     pub grain: Grain,
 }
 
+/// Bloom: highlights spread a soft glow. 0..100 each.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Glow {
+    pub amount: f64,
+    pub threshold: f64,
+    pub size: f64,
+}
+
+impl Default for Glow {
+    fn default() -> Self {
+        Glow { amount: 0.0, threshold: 70.0, size: 50.0 }
+    }
+}
+
+/// Red-orange fringe around bright areas, as from film without an anti-halation layer. 0..100.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Halation {
+    pub amount: f64,
+    pub size: f64,
+}
+
+impl Default for Halation {
+    fn default() -> Self {
+        Halation { amount: 0.0, size: 40.0 }
+    }
+}
+
+/// Diffusion: a blurred copy lightens the image (dreamy, lower micro-contrast). 0..100.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoftFocus {
+    pub amount: f64,
+    pub size: f64,
+}
+
+impl Default for SoftFocus {
+    fn default() -> Self {
+        SoftFocus { amount: 0.0, size: 50.0 }
+    }
+}
+
+/// Coloured light washing in from one edge. Amount 0..100, hue 0..360°, angle 0..360°
+/// (0: from the right).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LightLeak {
+    pub amount: f64,
+    pub hue: f64,
+    pub angle: f64,
+}
+
+impl Default for LightLeak {
+    fn default() -> Self {
+        LightLeak { amount: 0.0, hue: 25.0, angle: 0.0 }
+    }
+}
+
+/// Lens flare: a bright core, halo and ring at (x, y), 0..100 % of the frame. Amount 0..100.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Flare {
+    pub amount: f64,
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Default for Flare {
+    fn default() -> Self {
+        Flare { amount: 0.0, x: 75.0, y: 25.0 }
+    }
+}
+
+/// Two-colour toning: shadows toward one hue, highlights toward another. Amount 0..100, hues
+/// 0..360°.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Duotone {
+    pub amount: f64,
+    pub shadow_hue: f64,
+    pub highlight_hue: f64,
+}
+
+impl Default for Duotone {
+    fn default() -> Self {
+        Duotone { amount: 0.0, shadow_hue: 220.0, highlight_hue: 40.0 }
+    }
+}
+
+/// Tilt-shift (miniature look): a sharp band at `angle`° (0: horizontal, 0..180) that blurs
+/// more with distance. `position`: where the band crosses the frame, across the band; `amount`:
+/// the strongest blur; `width`: the band's thickness. 0..100 each.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TiltShift {
+    pub amount: f64,
+    pub position: f64,
+    pub angle: f64,
+    pub width: f64,
+}
+
+impl Default for TiltShift {
+    fn default() -> Self {
+        TiltShift { amount: 0.0, position: 55.0, angle: 0.0, width: 20.0 }
+    }
+}
+
+/// Creative Studio looks, applied after the masks and before sharpening, vignette and grain.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Creative {
+    pub glow: Glow,
+    pub halation: Halation,
+    pub soft_focus: SoftFocus,
+    pub light_leak: LightLeak,
+    pub flare: Flare,
+    pub duotone: Duotone,
+    pub tilt_shift: TiltShift,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sharpening {
@@ -377,6 +498,7 @@ pub struct DevelopSettings {
     pub black_and_white: BlackAndWhite,
     pub color_grading: ColorGrading,
     pub effects: Effects,
+    pub creative: Creative,
     pub detail: Detail,
     pub optics: Optics,
     pub calibration: Calibration,
@@ -400,6 +522,7 @@ impl Default for DevelopSettings {
             black_and_white: BlackAndWhite::default(),
             color_grading: ColorGrading::default(),
             effects: Effects::default(),
+            creative: Creative::default(),
             detail: Detail::default(),
             optics: Optics::default(),
             calibration: Calibration::default(),
@@ -476,6 +599,14 @@ impl DevelopSettings {
         let gr = &mut s.effects.grain;
         clamp_all([&mut gr.amount, &mut gr.size, &mut gr.roughness], 0.0, 100.0);
 
+        let cr = &mut s.creative;
+        let (glow, halation, soft) = (&mut cr.glow, &mut cr.halation, &mut cr.soft_focus);
+        clamp_all([&mut glow.amount, &mut glow.threshold, &mut glow.size, &mut halation.amount, &mut halation.size, &mut soft.amount, &mut soft.size], 0.0, 100.0);
+        let (leak, flare, duo, tilt) = (&mut cr.light_leak, &mut cr.flare, &mut cr.duotone, &mut cr.tilt_shift);
+        clamp_all([&mut leak.amount, &mut flare.amount, &mut flare.x, &mut flare.y, &mut duo.amount, &mut tilt.amount, &mut tilt.position, &mut tilt.width], 0.0, 100.0);
+        clamp_all([&mut leak.hue, &mut leak.angle, &mut duo.shadow_hue, &mut duo.highlight_hue], 0.0, 360.0);
+        tilt.angle = clamp_or_zero(tilt.angle, 0.0, 180.0);
+
         let c = &mut s.calibration;
         clamp_all(
             [&mut c.shadow_tint, &mut c.red_hue, &mut c.red_saturation, &mut c.green_hue, &mut c.green_saturation, &mut c.blue_hue, &mut c.blue_saturation],
@@ -504,12 +635,12 @@ impl DevelopSettings {
 const WEB_DEFAULTS: &str = include_str!("../tests/golden/default-settings.json");
 
 /// Settings (dotted paths) this port renders completely. Everything else must be at its
-/// default value; `profile` and `whiteBalance.mode` are checked separately below.
-const SUPPORTED_PATHS: [&str; 23] = [
+/// default value; `profile` and `masks` are checked separately below.
+const SUPPORTED_PATHS: [&str; 18] = [
     "profile",
     "profileAmount",
-    "whiteBalance.temperature",
-    "whiteBalance.tint",
+    // Automatic white balance and auto CA use measurements of the source (see auto.rs).
+    "whiteBalance",
     "light",
     "toneCurve",
     "color",
@@ -518,28 +649,21 @@ const SUPPORTED_PATHS: [&str; 23] = [
     "blackAndWhite",
     "colorGrading",
     "effects",
+    "creative",
     "detail",
+    "optics",
     "calibration",
     "geometry",
     "crop",
     // Except AI selections without a plane and unknown component types (checked below).
     "masks",
-    "optics.lensProfile",
-    "optics.distortion",
-    "optics.vignetting",
-    "optics.caRedCyan",
-    "optics.caBlueYellow",
-    // Not `optics.chromaticAberration`: its correction is measured from the image
-    // (`measureLateralCa` in auto.ts), which is not ported yet.
-    // Only "auto" changes the render (checked below); "asShot" and "custom" render alike.
-    "whiteBalance.mode",
 ];
 
 /// Dotted paths of settings that differ from the web app's defaults but are not rendered by
-/// this port yet (for example `creative`), plus settings it renders only in part: a profile it
-/// does not know, automatic white balance, mask components of an unknown type, and AI mask
-/// components (`masks.2.components.0`) whose selection plane is not in `ai_planes` (the render
-/// leaves those masks out).
+/// this port yet (for example `retouch`), plus settings it renders only in part: a profile it
+/// does not know, mask components of an unknown type, and AI mask components
+/// (`masks.2.components.0`) whose selection plane is not in `ai_planes` (the render leaves those
+/// masks out).
 pub fn unsupported_settings(settings: &Value, ai_planes: &AiPlanes) -> Vec<String> {
     let defaults: Value = serde_json::from_str(WEB_DEFAULTS).expect("embedded defaults are valid JSON");
     let mut out = Vec::new();
@@ -554,9 +678,6 @@ pub fn unsupported_settings(settings: &Value, ai_planes: &AiPlanes) -> Vec<Strin
     // The web app renders an unknown profile as Standard; a newer web app may know it, though.
     if settings.get("profile").and_then(Value::as_str).is_some_and(|p| !is_known_profile(p)) {
         out.push("profile".into());
-    }
-    if settings.pointer("/whiteBalance/mode").and_then(Value::as_str).is_some_and(|m| m == "auto") {
-        out.push("whiteBalance.mode".into());
     }
     if let Some(masks) = settings.get("masks") {
         match serde_json::from_value::<Vec<Mask>>(masks.clone()) {
@@ -625,7 +746,10 @@ mod tests {
         v["optics"]["chromaticAberration"] = 50.into();
         v["crop"]["angle"] = 3.into();
         v["geometry"]["vertical"] = 30.into();
+        v["creative"]["glow"]["amount"] = 40.into();
+        v["creative"]["tiltShift"]["angle"] = 90.into();
         v["retouch"] = serde_json::json!([{ "x": 0.5 }]);
+        v["background"]["mode"] = "blur".into();
         v["profile"] = "my-own-profile".into();
         v["whiteBalance"]["mode"] = "auto".into();
         v["light"]["exposure"] = 1.into();
@@ -637,7 +761,7 @@ mod tests {
         ]);
         let mut list = unsupported_settings(&v, &AiPlanes::default());
         list.sort();
-        assert_eq!(list, ["masks.0.components.1", "masks.1.components.0", "optics.chromaticAberration", "profile", "retouch", "whiteBalance.mode"]);
+        assert_eq!(list, ["background.mode", "masks.0.components.1", "masks.1.components.0", "profile", "retouch"]);
         let mut ai = AiPlanes::default();
         ai.insert("sky", std::sync::Arc::new(crate::masks::MaskPlane::new(1, 1, vec![1.0]).unwrap()));
         assert!(!unsupported_settings(&v, &ai).contains(&"masks.0.components.1".to_string()));

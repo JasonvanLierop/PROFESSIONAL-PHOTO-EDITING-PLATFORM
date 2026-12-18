@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use pe_develop::auto::AutoAnalysis;
 use pe_develop::color::ColorSpace;
 use pe_develop::cpu::render_cpu;
 use pe_develop::gpu::GpuRenderer;
@@ -223,6 +224,9 @@ fn run(mut a: Args) -> Result<(), String> {
         }
         size = Some(target);
     }
+    // Auto white balance and auto CA measure the photo as Develop sees it (see auto.rs).
+    let mut auto = AutoAnalysis::default();
+    auto.measure_for(&a.settings, &full);
     let t = Instant::now();
     let image = if full_w.max(full_h) > source_side { downscale(&full, source_side) } else { full };
     println!(
@@ -234,7 +238,7 @@ fn run(mut a: Args) -> Result<(), String> {
         image.height,
         ms(t)
     );
-    let ctx = RenderContext { full_width: full_w, full_height: full_h, ..RenderContext::new(is_raw, image.width, image.height) };
+    let ctx = RenderContext { full_width: full_w, full_height: full_h, auto, ..RenderContext::new(is_raw, image.width, image.height) };
     let Some(path) = path else {
         return bench(&image, &a, &ctx);
     };

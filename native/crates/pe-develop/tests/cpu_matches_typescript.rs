@@ -13,11 +13,10 @@ const TOLERANCE: f32 = 2e-6;
 #[test]
 fn every_golden_case_matches() {
     let golden = common::load();
-    let image = golden.image();
     assert!(golden.cases.len() >= 15);
     for case in &golden.cases {
-        let context = case.context(&golden);
-        let params = build_render_params(&case.settings(&context), &context);
+        let common::Prepared { image, context, settings } = case.prepare(&golden);
+        let params = build_render_params(&settings, &context);
         let out = render_cpu(&image, &params, ColorSpace::Srgb);
         assert_eq!((out.width, out.height), (case.width, case.height), "{}: output size", case.name);
         let (de, ie) = common::max_diff(&out.encoded, &case.encoded);
@@ -34,7 +33,8 @@ fn the_cases_actually_change_the_photo() {
     let golden = common::load();
     let default = &golden.cases.iter().find(|c| c.name == "default").unwrap().srgb;
     // A crop changes the size, which the CPU test checks; compare the cases of the same size.
-    for case in golden.cases.iter().filter(|c| c.name != "default" && (c.width, c.height) == (golden.width, golden.height)) {
+    let same_photo = |c: &&common::GoldenCase| c.image.is_none() && (c.width, c.height) == (golden.width, golden.height);
+    for case in golden.cases.iter().filter(same_photo).filter(|c| c.name != "default") {
         let (d, _) = common::max_diff(default, &case.srgb);
         assert!(d > 0.02, "{} looks like the default render", case.name);
     }

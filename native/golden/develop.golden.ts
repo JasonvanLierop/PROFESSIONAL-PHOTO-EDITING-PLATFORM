@@ -8,10 +8,12 @@
 import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "vitest";
-import { conversionMatrix } from "@/modules/develop/color";
+import { analyzeImage } from "@/modules/develop/auto";
+import { conversionMatrix, decode } from "@/modules/develop/color";
 import { buildRenderParams } from "@/modules/develop/pipeline/params";
 import { darkChannel, estimateAtmosphere, outputTransform, renderCpu } from "@/modules/develop/pipeline/cpuRenderer";
 import { downscaleImage } from "@/modules/develop/pipeline/convert";
+import { lightBuffer, sampleLight, Spread } from "@/modules/develop/pipeline/creative";
 import { blurredLuma } from "@/modules/develop/pipeline/filters";
 import { createImage, type FloatImage, type Plane } from "@/modules/develop/pipeline/image";
 import { newPointColor, type PointColor } from "@/modules/develop/pointColor";
@@ -41,8 +43,42 @@ function testImage(): FloatImage {
   return img;
 }
 
+/** Size of the lateral-CA chart (see caChart). */
+const CHART_WIDTH = 64;
+const CHART_HEIGHT = 48;
+/** Magnification of red and blue relative to green in the chart (lateral CA). */
+const CHART_CA = { red: 0.003, blue: -0.002 };
+
+/**
+ * Test chart for Auto white balance and auto CA: concentric rings around the centre (strong radial
+ * edges) under a warm colour cast, with red drawn larger and blue smaller than green, as a lens
+ * with lateral chromatic aberration would. Every value stays below the clipping limit of the
+ * white balance measurement.
+ */
+function caChart(): FloatImage {
+  const img = createImage(CHART_WIDTH, CHART_HEIGHT);
+  const ring = (r: number) => 0.3 + 0.25 * Math.sin((r * 2 * Math.PI) / 7);
+  const cast = [1.3, 1, 0.75];
+  for (let y = 0; y < CHART_HEIGHT; y++) {
+    for (let x = 0; x < CHART_WIDTH; x++) {
+      const r = Math.hypot(x + 0.5 - CHART_WIDTH / 2, y + 0.5 - CHART_HEIGHT / 2);
+      const i = (y * CHART_WIDTH + x) * 4;
+      img.data[i] = cast[0] * ring(r / (1 + CHART_CA.red));
+      img.data[i + 1] = cast[1] * ring(r);
+      img.data[i + 2] = cast[2] * ring(r / (1 + CHART_CA.blue));
+      img.data[i + 3] = 1;
+    }
+  }
+  return img;
+}
+
+/** Input images besides the test photo, by name (a case's `image`). */
+const IMAGES = { ca_chart: caChart() };
+
 interface Case {
   name: string;
+  /** Input image (IMAGES); the test photo when absent. */
+  image?: keyof typeof IMAGES;
   isRaw: boolean;
   patch: Parameters<typeof mergeSettings>[1];
   /** Starts from the web app's RAW defaults (capture sharpening, colour noise reduction). */
@@ -442,6 +478,78 @@ const CASES: Case[] = [
       ],
     },
   },
+
+  // Creative looks: each at both ends of its sliders.
+  { name: "creative_glow_wide_low_threshold", isRaw: false, patch: { creative: { glow: { amount: 100, threshold: 0, size: 100 } } } },
+  { name: "creative_glow_tight_high_threshold", isRaw: true, patch: { creative: { glow: { amount: 100, threshold: 100, size: 0 } } } },
+  { name: "creative_glow_faint", isRaw: false, patch: { creative: { glow: { amount: 1, threshold: 50, size: 50 } } } },
+  { name: "creative_halation_wide", isRaw: false, patch: { creative: { halation: { amount: 100, size: 100 } } } },
+  { name: "creative_halation_tight", isRaw: true, patch: { creative: { halation: { amount: 100, size: 0 } }, light: { exposure: -1 } } },
+  { name: "creative_soft_focus_wide", isRaw: false, patch: { creative: { softFocus: { amount: 100, size: 100 } } } },
+  { name: "creative_soft_focus_tight", isRaw: false, patch: { creative: { softFocus: { amount: 100, size: 0 } }, light: { exposure: -1.5 } } },
+  { name: "creative_light_leak_right_red", isRaw: false, patch: { creative: { lightLeak: { amount: 100, hue: 0, angle: 0 } } } },
+  { name: "creative_light_leak_wrapped", isRaw: false, patch: { creative: { lightLeak: { amount: 100, hue: 360, angle: 360 } }, light: { exposure: -2 } } },
+  { name: "creative_light_leak_corner", isRaw: true, patch: { creative: { lightLeak: { amount: 60, hue: 200, angle: 135 } } } },
+  { name: "creative_flare_top_left", isRaw: false, patch: { creative: { flare: { amount: 100, x: 0, y: 0 } }, light: { exposure: -2 } } },
+  { name: "creative_flare_bottom_right", isRaw: false, patch: { creative: { flare: { amount: 100, x: 100, y: 100 } }, light: { exposure: -2 } } },
+  { name: "creative_flare_centre_ring", isRaw: false, patch: { creative: { flare: { amount: 40, x: 50, y: 50 } }, light: { exposure: -1 } } },
+  { name: "creative_duotone_red_full", isRaw: false, patch: { creative: { duotone: { amount: 100, shadowHue: 0, highlightHue: 360 } } } },
+  { name: "creative_duotone_blue_gold", isRaw: true, patch: { creative: { duotone: { amount: 100, shadowHue: 220, highlightHue: 40 } } } },
+  { name: "creative_tilt_shift_top_thin", isRaw: false, patch: { creative: { tiltShift: { amount: 100, position: 0, angle: 0, width: 0 } } } },
+  { name: "creative_tilt_shift_wide_turned", isRaw: false, patch: { creative: { tiltShift: { amount: 100, position: 100, angle: 180, width: 100 } } } },
+  { name: "creative_tilt_shift_diagonal", isRaw: false, patch: { creative: { tiltShift: { amount: 50, position: 30, angle: 45, width: 20 } } } },
+  // Every look at once, at preview scale, after the blur passes and before sharpening.
+  {
+    name: "creative_everything_preview",
+    isRaw: true,
+    rawDefaults: true,
+    fullSize: [WIDTH * 4, HEIGHT * 4],
+    patch: {
+      effects: { clarity: 30, texture: 20, dehaze: 20, vignette: { amount: -30 }, grain: { amount: 20 } },
+      detail: { sharpening: { amount: 80, masking: 10 } },
+      creative: {
+        glow: { amount: 60, threshold: 40, size: 70 },
+        halation: { amount: 50, size: 60 },
+        softFocus: { amount: 40, size: 30 },
+        lightLeak: { amount: 50, hue: 30, angle: 300 },
+        flare: { amount: 30, x: 20, y: 70 },
+        duotone: { amount: 30, shadowHue: 200, highlightHue: 50 },
+        tiltShift: { amount: 80, position: 60, angle: 20, width: 15 },
+      },
+    },
+  },
+  // With crop, straighten and masks: the looks follow the crop (output frame), after the masks.
+  {
+    name: "creative_crop_masks_preview",
+    isRaw: true,
+    fullSize: [WIDTH * 2, HEIGHT * 2],
+    aiPlanes: ["subject"],
+    patch: {
+      crop: { ...crop(0.1, 0.05, 0.85, 0.9), angle: 8 },
+      geometry: { vertical: 20 },
+      masks: [
+        mask([radial(0.4, 0.5, 0.25, 0.2, 15, 60)], { exposure: 1.2, clarity: 40 }),
+        mask([ai("subject"), linear(0.1, 0.1, 0.9, 0.9, "subtract")], { temperature: 40, saturation: -50 }),
+      ],
+      creative: {
+        glow: { amount: 80, threshold: 30, size: 100 },
+        lightLeak: { amount: 70, hue: 330, angle: 90 },
+        flare: { amount: 50, x: 30, y: 40 },
+        tiltShift: { amount: 100, position: 40, angle: 160, width: 10 },
+      },
+    },
+  },
+
+  // Auto white balance and auto CA, measured from the input (as Develop does) and applied.
+  { name: "auto_white_balance_chart", image: "ca_chart", isRaw: false, patch: { whiteBalance: { mode: "auto" } } },
+  { name: "auto_white_balance_photo", isRaw: true, patch: { whiteBalance: { mode: "auto", temperature: 25, tint: -15 } } },
+  { name: "auto_ca_chart", image: "ca_chart", isRaw: false, patch: { optics: { chromaticAberration: 100 } } },
+  {
+    name: "auto_ca_wb_crop_chart",
+    image: "ca_chart",
+    isRaw: true,
+    patch: { whiteBalance: { mode: "auto" }, optics: { chromaticAberration: 40, caRedCyan: 30 }, crop: { ...crop(0.05, 0.1, 0.9, 0.95), angle: -5 } },
+  },
 ];
 
 /** A mask with unique component ids (the web app's brush cache is keyed by component id). */
@@ -540,6 +648,14 @@ function filterGolden(source: FloatImage) {
   const dark = darkChannel(img, atmosphere);
   const matrix: [number, number, number, number, number, number, number, number, number] = [0.36, 0.03, -0.015, 0.006, 0.27, 0.009, -0.03, 0.015, 0.42];
   const proxy = downscaleImage(img, 64);
+  // Light buffers of the creative looks at reduced resolution (factors 2, 3 and 4), with a few
+  // reads at full-resolution pixels.
+  const lights = ([[Spread.Glow, 12], [Spread.Halation, 30], [Spread.All, 20]] as const).map(([spread, sigma]) => {
+    const threshold = decode(0.35 + 0.7 * 0.6);
+    const buffer = lightBuffer(img, spread, sigma, threshold);
+    const samples = [[0, 0], [7, 3], [64, 50], [129, 99], [33, 81]].map(([x, y]) => [x, y, ...sampleLight(buffer, x, y)]);
+    return { spread, sigma, threshold, factor: buffer.factor, width: buffer.image.width, height: buffer.image.height, rgb: compact(buffer.image.data), samples };
+  });
   return {
     width: FILTER_WIDTH,
     height: FILTER_HEIGHT,
@@ -547,30 +663,41 @@ function filterGolden(source: FloatImage) {
     darkChannel: { atmosphere, factor: dark.factor, width: dark.plane.width, height: dark.plane.height, plane: planeValues(dark.plane) },
     atmosphere: { matrix, result: estimateAtmosphere(img, matrix) },
     proxy: { maxSize: 64, width: proxy.width, height: proxy.height, rgb: compact(proxy.data) },
+    lightBuffers: lights,
   };
 }
 
 test("write golden data", () => {
   const source = testImage();
   const toSrgb = conversionMatrix("rec2020", "srgb");
-  const cases = CASES.map(({ name, isRaw, patch, rawDefaults, fullSize, overlayMaskId, aiPlanes = [], unsupported = [] }) => {
+  // Develop measures every photo once (Auto white balance, auto CA) and passes the results along.
+  const analyses = new Map<FloatImage, ReturnType<typeof analyzeImage>>();
+  const analysis = (img: FloatImage) => analyses.get(img) ?? analyses.set(img, analyzeImage(img)).get(img)!;
+  const cases = CASES.map(({ name, image, isRaw, patch, rawDefaults, fullSize, overlayMaskId, aiPlanes = [], unsupported = [] }) => {
     const settings: DevelopSettings = mergeSettings(rawDefaults ? defaultSettingsFor(true) : defaultSettings(), patch);
-    const [fullWidth, fullHeight] = fullSize ?? [WIDTH, HEIGHT];
+    const input = image ? IMAGES[image] : source;
+    const [fullWidth, fullHeight] = fullSize ?? [input.width, input.height];
     const ai: AiPlaneLookup = (target) => (aiPlanes.includes(target as keyof typeof AI_PLANES) ? { plane: AI_PLANES[target as keyof typeof AI_PLANES], version: target } : null);
-    const params = buildRenderParams(settings, { isRaw, srcWidth: WIDTH, srcHeight: HEIGHT, fullWidth, fullHeight, overlayMaskId, ai });
-    const encoded = renderCpu({ source, params });
+    const { whiteBalance: autoWhiteBalance, lateralCa: autoCa } = analysis(input);
+    const params = buildRenderParams(settings, { isRaw, srcWidth: input.width, srcHeight: input.height, fullWidth, fullHeight, overlayMaskId, ai, autoWhiteBalance, autoCa });
+    const encoded = renderCpu({ source: input, params });
     const srgb = outputTransform(encoded, toSrgb);
     const rgb = (img: FloatImage) => compact(img.data);
     const { width, height } = encoded;
     const planes = Object.fromEntries(aiPlanes.map((t) => [t, { width: AI_PLANES[t].width, height: AI_PLANES[t].height, data: planeValues(AI_PLANES[t]) }]));
-    return { name, isRaw, fullWidth, fullHeight, overlayMaskId, aiPlanes: planes, unsupported, settings, width, height, encoded: rgb(encoded), srgb: rgb(srgb) };
+    return { name, image, isRaw, fullWidth, fullHeight, overlayMaskId, aiPlanes: planes, unsupported, settings, width, height, encoded: rgb(encoded), srgb: rgb(srgb) };
   });
+  // The measurements on their own, for every input image.
+  const inputs: Array<[string, FloatImage]> = [["photo", source], ...Object.entries(IMAGES)];
+  const auto = inputs.map(([image, img]) => ({ image, whiteBalance: analysis(img).whiteBalance, lateralCa: analysis(img).lateralCa }));
   const out = {
     note: "Generated by native/golden/develop.golden.ts from the TypeScript CPU reference renderer. Do not edit.",
     width: WIDTH,
     height: HEIGHT,
     input: compact(source.data),
+    images: Object.fromEntries(Object.entries(IMAGES).map(([name, img]) => [name, { width: img.width, height: img.height, rgb: compact(img.data) }])),
     cases,
+    auto,
     filters: filterGolden(source),
   };
   const path = fileURLToPath(new URL("../crates/pe-develop/tests/golden/develop.json", import.meta.url));

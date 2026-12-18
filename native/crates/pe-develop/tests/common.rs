@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use pe_develop::auto::LateralCa;
 use pe_develop::masks::{AiPlanes, MaskPlane};
 use pe_develop::params::RenderContext;
 use pe_develop::settings::{unsupported_settings, DevelopSettings};
@@ -14,6 +15,9 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 pub struct GoldenCase {
     pub name: String,
+    /// Input image (`Golden::images`); the test photo when absent.
+    #[serde(default)]
+    pub image: Option<String>,
     #[serde(rename = "isRaw")]
     pub is_raw: bool,
     /// Size of the original the test photo is a preview of.
@@ -50,8 +54,42 @@ pub struct Golden {
     pub width: u32,
     pub height: u32,
     pub input: Vec<f32>,
+    /// Input images besides the test photo, by name.
+    pub images: BTreeMap<String, GoldenImage>,
     pub cases: Vec<GoldenCase>,
+    /// Auto white balance and auto CA measured on each input image ("photo" or a name in
+    /// `images`).
+    pub auto: Vec<GoldenAuto>,
     pub filters: FilterGolden,
+}
+
+/// Linear RGB, 3 floats per pixel.
+#[derive(Deserialize)]
+pub struct GoldenImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<f32>,
+}
+
+#[derive(Deserialize)]
+pub struct GoldenAuto {
+    pub image: String,
+    #[serde(rename = "whiteBalance")]
+    pub white_balance: [f64; 3],
+    #[serde(rename = "lateralCa")]
+    pub lateral_ca: GoldenLateralCa,
+}
+
+#[derive(Deserialize)]
+pub struct GoldenLateralCa {
+    pub red: f64,
+    pub blue: f64,
+}
+
+impl From<&GoldenLateralCa> for LateralCa {
+    fn from(ca: &GoldenLateralCa) -> Self {
+        LateralCa { red: ca.red, blue: ca.blue }
+    }
 }
 
 /// The blur building blocks on their own, on a larger image (see `filterImage` in
@@ -66,6 +104,22 @@ pub struct FilterGolden {
     pub dark_channel: GoldenDarkChannel,
     pub atmosphere: GoldenAtmosphere,
     pub proxy: GoldenProxy,
+    #[serde(rename = "lightBuffers")]
+    pub light_buffers: Vec<GoldenLightBuffer>,
+}
+
+/// A light buffer of the creative looks (`lightBuffer` in creative.ts) and bilinear reads of it
+/// at full-resolution pixels: `[x, y, r, g, b]`.
+#[derive(Deserialize)]
+pub struct GoldenLightBuffer {
+    pub spread: u32,
+    pub sigma: f64,
+    pub threshold: f64,
+    pub factor: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<f32>,
+    pub samples: Vec<[f64; 5]>,
 }
 
 #[derive(Deserialize)]
@@ -126,34 +180,55 @@ impl Golden {
         LinearImage { width: fw, height: fh, data }
     }
 
+    /// The test photo as linear RGBA.
     pub fn image(&self) -> LinearImage {
-        let mut data = Vec::with_capacity(self.input.len() / 3 * 4);
-        for px in self.input.chunks_exact(3) {
-            data.extend_from_slice(&[px[0], px[1], px[2], 1.0]);
+        rgba(self.width, self.height, &self.input)
+    }
+
+    /// An input image by name: "photo" (the test photo) or a name in `images`.
+    pub fn named_image(&self, name: &str) -> LinearImage {
+        match name {
+            "photo" => self.image(),
+            _ => {
+                let img = &self.images[name];
+                rgba(img.width, img.height, &img.rgb)
+            }
         }
-        LinearImage { width: self.width, height: self.height, data }
     }
 }
 
+fn rgba(width: u32, height: u32, rgb: &[f32]) -> LinearImage {
+    let data = rgb.chunks_exact(3).flat_map(|px| [px[0], px[1], px[2], 1.0]).collect();
+    LinearImage { width, height, data }
+}
+
+/// What a golden case renders: the input image, its context (with the measurements the settings
+/// ask for, made as Develop makes them) and the settings.
+pub struct Prepared {
+    pub image: LinearImage,
+    pub context: RenderContext,
+    pub settings: DevelopSettings,
+}
+
 impl GoldenCase {
-    pub fn context(&self, golden: &Golden) -> RenderContext {
+    /// Also checks that the port reports exactly what it cannot render.
+    pub fn prepare(&self, golden: &Golden) -> Prepared {
+        let image = golden.named_image(self.image.as_deref().unwrap_or("photo"));
         let mut ai_planes = AiPlanes::default();
         for (target, p) in &self.ai_planes {
             ai_planes.insert(target.clone(), Arc::new(MaskPlane::new(p.width, p.height, p.data.clone()).expect("valid AI plane")));
         }
-        RenderContext {
+        assert_eq!(unsupported_settings(&self.settings, &ai_planes), self.unsupported, "{}: unsupported settings", self.name);
+        let settings: DevelopSettings = serde_json::from_value(self.settings.clone()).expect("settings deserialise");
+        let mut context = RenderContext {
             full_width: self.full_width,
             full_height: self.full_height,
             ai_planes,
             overlay_mask_id: self.overlay_mask_id.clone(),
-            ..RenderContext::new(self.is_raw, golden.width, golden.height)
-        }
-    }
-
-    /// The settings of the case; checks that the port reports exactly what it cannot render.
-    pub fn settings(&self, context: &RenderContext) -> DevelopSettings {
-        assert_eq!(unsupported_settings(&self.settings, &context.ai_planes), self.unsupported, "{}: unsupported settings", self.name);
-        serde_json::from_value(self.settings.clone()).expect("settings deserialise")
+            ..RenderContext::new(self.is_raw, image.width, image.height)
+        };
+        context.auto.measure_for(&settings, &image);
+        Prepared { image, context, settings }
     }
 }
 

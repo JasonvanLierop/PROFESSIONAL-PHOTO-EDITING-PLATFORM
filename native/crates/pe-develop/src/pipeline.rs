@@ -5,11 +5,12 @@
 //! whole image of the stage before it, so it splits the stages into segments:
 //!
 //! ```text
-//! linear ─┬─ NR, dehaze dark channel ─┬─ tone ─┬─ clarity/texture blur ─┬─ colour ─┬─ mask clarity blur ─┬─ masks ─┬─ sharpening blur ─┬─ final
+//! linear ─┬─ NR, dehaze dark channel ─┬─ tone ─┬─ clarity/texture blur ─┬─ colour ─┬─ mask clarity blur ─┬─ masks
+//!         ─┬─ light buffers ─┬─ creative ─┬─ sharpening blur ─┬─ final
 //! ```
 //!
 //! With none of those settings in use, the whole pipeline is a single pass. Without masks the
-//! masks stage does nothing.
+//! masks stage does nothing, without creative looks the creative stage.
 
 use crate::params::RenderParams;
 
@@ -26,12 +27,14 @@ pub enum Stage {
     Color = 2,
     /// Masks (local adjustments).
     Masks = 3,
+    /// Creative looks (glow, halation, soft focus, light leak, flare, duotone, tilt-shift).
+    Creative = 4,
     /// Sharpening, vignette and grain.
-    Final = 4,
+    Final = 5,
 }
 
 impl Stage {
-    pub const ALL: [Stage; 5] = [Stage::Linear, Stage::Tone, Stage::Color, Stage::Masks, Stage::Final];
+    pub const ALL: [Stage; 6] = [Stage::Linear, Stage::Tone, Stage::Color, Stage::Masks, Stage::Creative, Stage::Final];
 }
 
 /// A run of consecutive stages rendered in one pass, `first..=last`.
@@ -69,6 +72,7 @@ impl RenderParams {
             Stage::Tone => self.noise_reduction_active() || self.dark_channel_needed(),
             Stage::Color => self.clarity != 0.0 || self.texture != 0.0,
             Stage::Masks => self.mask_clarity_needed(),
+            Stage::Creative => self.creative.needs_light_buffers(),
             Stage::Final => self.sharpening_active(),
         }
     }
@@ -109,13 +113,24 @@ mod tests {
         assert_eq!(segments(|s| s.effects.dehaze = 50.0), [(Linear, Linear), (Tone, Final)]);
         assert_eq!(segments(|s| s.detail.noise_reduction.color = 10.0), [(Linear, Linear), (Tone, Final)]);
         assert_eq!(segments(|s| s.effects.texture = -10.0), [(Linear, Tone), (Color, Final)]);
-        assert_eq!(segments(|s| s.detail.sharpening.amount = 40.0), [(Linear, Masks), (Final, Final)]);
+        assert_eq!(segments(|s| s.detail.sharpening.amount = 40.0), [(Linear, Creative), (Final, Final)]);
         let local_clarity = Mask {
             components: vec![MaskComponent { id: "c".into(), mode: ComponentMode::Add, invert: false, shape: ComponentShape::Linear(LinearShape::default()) }],
             adjust: LocalAdjustments { clarity: 30.0, ..Default::default() },
             ..Mask::default()
         };
         assert_eq!(segments(|s| s.masks = vec![local_clarity.clone()]), [(Linear, Color), (Masks, Final)]);
+        // Looks that spread light need the whole masked image; the others are per pixel.
+        assert_eq!(segments(|s| s.creative.glow.amount = 30.0), [(Linear, Masks), (Creative, Final)]);
+        assert_eq!(segments(|s| s.creative.tilt_shift.amount = 30.0), [(Linear, Masks), (Creative, Final)]);
+        assert_eq!(
+            segments(|s| {
+                s.creative.light_leak.amount = 30.0;
+                s.creative.flare.amount = 30.0;
+                s.creative.duotone.amount = 30.0;
+            }),
+            [(Linear, Final)]
+        );
         let mut exposure_only = local_clarity.clone();
         exposure_only.adjust = LocalAdjustments { exposure: 1.0, ..Default::default() };
         assert_eq!(segments(|s| s.masks = vec![exposure_only]), [(Linear, Final)]);
@@ -125,7 +140,14 @@ mod tests {
                 s.detail.noise_reduction.luminance = 20.0;
                 s.detail.sharpening.amount = 40.0;
             }),
-            [(Linear, Linear), (Tone, Tone), (Color, Masks), (Final, Final)]
+            [(Linear, Linear), (Tone, Tone), (Color, Creative), (Final, Final)]
+        );
+        assert_eq!(
+            segments(|s| {
+                s.creative.soft_focus.amount = 50.0;
+                s.detail.sharpening.amount = 40.0;
+            }),
+            [(Linear, Masks), (Creative, Creative), (Final, Final)]
         );
     }
 }

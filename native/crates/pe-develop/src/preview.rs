@@ -43,6 +43,8 @@ impl std::error::Error for PreviewError {}
 
 struct Source {
     image: LinearImage,
+    /// Also keeps the measurements of the image for Auto white balance and auto CA, made when
+    /// settings first ask for them.
     context: RenderContext,
     /// False until the image is on the GPU, and when it cannot go there (then the CPU renders).
     on_gpu: bool,
@@ -109,7 +111,9 @@ impl PreviewRenderer {
     pub fn render(&mut self, settings: &DevelopSettings) -> Result<Frame, PreviewError> {
         let start = Instant::now();
         self.prepare();
-        let source = self.source.as_ref().ok_or(PreviewError::NoSource)?;
+        let source = self.source.as_mut().ok_or(PreviewError::NoSource)?;
+        source.context.auto.measure_for(settings, &source.image);
+        let source = &*source;
         let params = build_render_params(settings, &source.context);
         if let (true, Some(Ok(gpu))) = (source.on_gpu, self.gpu.as_mut()) {
             let out = gpu.render(&params, ColorSpace::Srgb, false).map_err(PreviewError::Gpu)?;
@@ -169,6 +173,20 @@ mod tests {
         brighter.light.exposure = 1.0;
         assert!(r.render(&brighter).unwrap().rgba[0] > normal.rgba[0]);
         assert_eq!(r.renderer_name(), "CPU");
+    }
+
+    #[test]
+    fn auto_white_balance_is_measured_from_the_source() {
+        let mut r = PreviewRenderer::cpu_only();
+        let warm = LinearImage { width: 4, height: 2, data: [0.27, 0.18, 0.11, 1.0].repeat(8) };
+        r.set_source(warm, RenderContext::new(false, 4, 2));
+        let as_shot = r.render(&DevelopSettings::default()).unwrap();
+        assert!(as_shot.rgba[0] > as_shot.rgba[2] + 40, "{:?}", &as_shot.rgba[..4]);
+        let mut auto = DevelopSettings::default();
+        auto.white_balance.mode = "auto".into();
+        let neutral = r.render(&auto).unwrap();
+        let [red, green, blue] = [0, 1, 2].map(|c| neutral.rgba[c] as i32);
+        assert!((red - green).abs() <= 1 && (blue - green).abs() <= 1, "{:?}", &neutral.rgba[..4]);
     }
 
     #[test]

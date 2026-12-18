@@ -2,7 +2,9 @@
 //! `src/modules/develop/pipeline/params.ts` (`buildRenderParams`). Both renderers consume only
 //! [`RenderParams`], so every slider-to-maths decision lives here.
 
+use crate::auto::AutoAnalysis;
 use crate::color::{hsv_to_rgb, luma, mul_mat3, white_balance_gains, Mat3, Vec3};
+use crate::creative::CreativeParams;
 use crate::geometry::GeometryParams;
 use crate::masks::{build_mask_params, AiPlanes, MaskParams};
 use crate::profiles::resolve_effective_settings;
@@ -32,6 +34,9 @@ pub struct RenderContext {
     pub ai_planes: AiPlanes,
     /// Develop preview only: the mask (by id) drawn as a coloured overlay.
     pub overlay_mask_id: Option<String>,
+    /// Measurements of the source for Auto white balance and auto CA; without one, that
+    /// correction is left out (as in the web app). See [`AutoAnalysis::measure_for`].
+    pub auto: AutoAnalysis,
 }
 
 impl RenderContext {
@@ -46,6 +51,7 @@ impl RenderContext {
             full_height: height,
             ai_planes: AiPlanes::default(),
             overlay_mask_id: None,
+            auto: AutoAnalysis::default(),
         }
     }
 }
@@ -126,6 +132,9 @@ pub struct RenderParams {
     pub grain_size: f64,
     pub grain_roughness: f64,
 
+    /// Creative looks (glow, halation, …), applied after the masks.
+    pub creative: CreativeParams,
+
     /// Masks (local adjustments) that change something, in order.
     pub masks: Vec<MaskParams>,
     /// Source width and height divided by the long side (mask distances use this space).
@@ -192,7 +201,12 @@ pub fn build_render_params(settings: &DevelopSettings, ctx: &RenderContext) -> R
     let scale = (ctx.src_width as f64 / ctx.full_width.max(1) as f64).min(1.0);
     let min_full = ctx.full_width.min(ctx.full_height) as f64;
 
-    let gains = white_balance_gains(s.white_balance.temperature, s.white_balance.tint);
+    let mut gains = white_balance_gains(s.white_balance.temperature, s.white_balance.tint);
+    if s.white_balance.mode == "auto" {
+        if let Some(auto) = ctx.auto.white_balance {
+            gains = [gains[0] * auto[0], gains[1] * auto[1], gains[2] * auto[2]];
+        }
+    }
     let exposure = 2f64.powf(s.light.exposure + if ctx.is_raw { ctx.baseline_exposure } else { 0.0 });
     let diag: Mat3 = [gains[0] * exposure, 0.0, 0.0, 0.0, gains[1] * exposure, 0.0, 0.0, 0.0, gains[2] * exposure];
     let linear_matrix = mul_mat3(&calibration_matrix(&s.calibration), &diag);
@@ -214,9 +228,11 @@ pub fn build_render_params(settings: &DevelopSettings, ctx: &RenderContext) -> R
     let long_side = ctx.full_width.max(ctx.full_height).max(1) as f64;
     let mask_aspect = [ctx.full_width as f64 / long_side, ctx.full_height as f64 / long_side];
     let mask_set = build_mask_params(&s.masks, mask_aspect, ctx.overlay_mask_id.as_deref(), &ctx.ai_planes);
+    let geometry = GeometryParams::new(&s, ctx.src_width, ctx.src_height, ctx.auto.lateral_ca.unwrap_or_default());
+    let creative = CreativeParams::new(&s.creative, long_side, scale, geometry.crop_size);
 
     RenderParams {
-        geometry: GeometryParams::new(&s, ctx.src_width, ctx.src_height),
+        geometry,
         linear_matrix,
 
         nr_luma: nr.luminance / 100.0,
@@ -266,6 +282,8 @@ pub fn build_render_params(settings: &DevelopSettings, ctx: &RenderContext) -> R
         grain_amount: grain.amount / 100.0,
         grain_size: ((1.0 + (grain.size / 100.0) * 4.0) * scale.max(0.25)).max(1.0),
         grain_roughness: grain.roughness / 100.0,
+
+        creative,
 
         masks: mask_set.masks,
         mask_aspect,
