@@ -37,7 +37,7 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 | T20 | Native engine on Android: Tauri cannot pass raw request bodies there; use a Channel/chunked transfer or a custom URI scheme, so Android also decodes with LibRaw 0.23 | M2 | agent | todo |
 | T21 | Robustness: decode limits for untrusted files (image crate `Limits`, LibRaw memory caps), fuzz pe-raw open with cargo-fuzz; native LibRaw no longer has the WASM sandbox | G13 | agent | todo |
 | T22 | Use `render_preview` for Develop in the app once pe-develop covers masks (T23); then Develop runs fully on the Rust GPU engine | M3 | agent | todo |
-| T23 | Masks / local adjustments in pe-develop: linear + radial gradients, brush, range masks (luminance/colour), mask combinations; AI masks enter as rasters from the UI until M5 | M3 | agent | in progress (resumed after spend limit) |
+| T23 | Masks / local adjustments in pe-develop: linear, radial, brush, colour + luminance range, AI selections (planes by target as input), add/subtract/intersect, invert, opacity, all 10 local sliders, overlay | M3 | agent | done: 108 golden cases CPU vs TS diff 0; GPU vs CPU ≤ 1.3e-5; real CR3 with 4 masks ≤ 1 code value; `unsupported_settings` now takes the AI planes |
 | T27 | Wire pe-export into the Tauri app (export command; keeps full-size pixels in Rust, fixes the slow 127 MB IPC transfer from T12) and add the IJG credit to the licence page | M2 | agent | todo |
 | W1 | GitHub PR #21 (fork, memory fixes #1–#5) reviewed and tested; waiting for the owner's OK to merge into claude/photo-editing-platform | web | boss | waiting for owner |
 | W2 | GitHub #22: dropped folders open files one at a time (slow big imports, flaky 30 s test) | web | boss | todo (asked owner where to deliver) |
@@ -113,6 +113,9 @@ One entry per finished task: what went well, what not, what changes.
   "failures" that all passed on a re-run with fixtures and one worker. Always compare against the
   base branch under the same conditions before calling a failure the PR's.
 
+- **T23 (masks).** Exact TS order and number handling (incl. V8's `Math.hypot`) gave diff 0 at the
+  first try again. CI round 1ac7274 was green on all five workflows (Linux, Windows ×2, Android).
+
 ## Phase A details
 
 ## Goal of phase A (go/no-go)
@@ -140,7 +143,7 @@ wgpu/WGSL on the GPU), and show it in a SwiftUI window on a Mac with sliders, fa
 Everything global: white balance (as shot / presets / custom), light, tone curves, colour, colour
 mixer, point colour, B&W, colour grading, calibration, all 9 profiles, effects (clarity, texture,
 dehaze, vignette, grain), detail (sharpening, noise reduction), crop, straighten, Transform,
-lens distortion, lens vignetting, manual CA. Not yet: masks (T23), creative effects (T24), auto
+lens distortion, lens vignetting, manual CA, masks (AI masks need their plane from the UI). Not yet: creative effects (T24), auto
 white balance and auto CA (T25), retouch and background (T26).
 
 ## How to run
