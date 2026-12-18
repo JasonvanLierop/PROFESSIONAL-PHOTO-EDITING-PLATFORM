@@ -1,0 +1,72 @@
+# Fast check that pe-develop's GPU shader compiles with FXC, the default Direct3D 12 compiler wgpu
+# uses on Windows. FXC rejects some valid shaders (issue #23), which otherwise only shows in the
+# slower native-windows run. Linux translates each compute entry point to HLSL with naga (the
+# naga version wgpu 31 uses); Windows compiles each file with the SDK's fxc.exe.
+name: shaders-fxc
+
+on:
+  push:
+    branches: ["claude/**"]
+    paths:
+      - "native/crates/pe-develop/src/shaders/**"
+      - "native/crates/pe-develop/src/gpu.rs"
+      - "native/scripts/shaders_to_hlsl.sh"
+      - ".github/workflows/shaders-fxc.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hlsl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/cache@v5
+        with:
+          path: ~/.cargo/bin/naga
+          key: naga-cli-31.0.1
+
+      - name: naga-cli 31.0.1 (the naga of wgpu 31)
+        run: command -v naga || cargo install naga-cli --version 31.0.1 --locked
+
+      - name: Translate every compute entry point to HLSL
+        run: native/scripts/shaders_to_hlsl.sh hlsl
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: hlsl
+          path: hlsl
+          retention-days: 7
+
+  fxc:
+    needs: hlsl
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: hlsl
+          path: hlsl
+
+      - name: Compile each entry point with FXC (cs_5_1)
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName | Select-Object -Last 1
+          if (-not $fxc) { Write-Error "fxc.exe not found in the Windows SDK"; exit 1 }
+          Write-Host "Using $($fxc.FullName)"
+          $failed = @()
+          foreach ($entry in Get-Content hlsl/entries.txt) {
+            Write-Host "::group::$entry"
+            & $fxc.FullName /nologo /T cs_5_1 /E $entry /Fo "hlsl/$entry.cso" "hlsl/$entry.hlsl"
+            if ($LASTEXITCODE -ne 0) { $failed += $entry }
+            Write-Host "::endgroup::"
+          }
+          if ($failed.Count -gt 0) { Write-Error "FXC failed for: $($failed -join ', ')"; exit 1 }
+          Write-Host "All entry points compile with FXC."

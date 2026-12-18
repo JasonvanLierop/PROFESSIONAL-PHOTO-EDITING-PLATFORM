@@ -47,45 +47,44 @@ fn mask_chroma(c: vec3<f32>) -> vec3<f32> {
 }
 
 // Weight of one component. xy: position in aspect space, uv: normalised source position.
+// If/else rather than `switch`: Direct3D's FXC compiler fails on a switch inside these loops.
 fn component_weight(c: MaskComponent, xy: vec2<f32>, uv: vec2<f32>, rgb: vec3<f32>) -> f32 {
     let p = c.p0;
+    let kind = c.head.x;
     var w = 0.0;
-    switch c.head.x {
-        case 0u: {
-            let d = p.zw - p.xy;
-            let t = dot(xy - p.xy, d) / max(dot(d, d), 1e-8);
-            w = 1.0 - smoothstep(0.0, 1.0, t);
+    if (kind == 0u) {
+        let d = p.zw - p.xy;
+        let t = dot(xy - p.xy, d) / max(dot(d, d), 1e-8);
+        w = 1.0 - smoothstep(0.0, 1.0, t);
+    } else if (kind == 1u) {
+        let q = xy - p.xy;
+        let r = vec2<f32>((c.p1.x * q.x + c.p1.y * q.y) / p.z, (-c.p1.y * q.x + c.p1.x * q.y) / p.w);
+        w = 1.0 - smoothstep(1.0 - c.p1.z, 1.0, length(r));
+    } else if (kind == 2u) {
+        if (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) {
+            let plane = PlaneInfo(c.head.w, u32(c.p1.x), u32(c.p1.y), 1u);
+            w = plane_sample(plane, uv.x * c.p1.x, uv.y * c.p1.y);
         }
-        case 1u: {
-            let q = xy - p.xy;
-            let r = vec2<f32>((c.p1.x * q.x + c.p1.y * q.y) / p.z, (-c.p1.y * q.x + c.p1.x * q.y) / p.w);
-            w = 1.0 - smoothstep(1.0 - c.p1.z, 1.0, length(r));
-        }
-        case 2u: {
-            if (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) {
-                let plane = PlaneInfo(c.head.w, u32(c.p1.x), u32(c.p1.y), 1u);
-                w = plane_sample(plane, uv.x * c.p1.x, uv.y * c.p1.y);
-            }
-        }
-        case 3u: {
-            let d = length(mask_chroma(rgb) - mask_chroma(p.xyz)) + 0.5 * abs(luma(rgb) - luma(p.xyz));
-            w = 1.0 - smoothstep(p.w * 0.4, p.w * 0.4 + 0.05 + p.w * 0.25, d);
-        }
-        default: {
-            let l = clamp(luma(rgb), 0.0, 1.0);
-            w = smoothstep(p.x - p.z, p.x, l) * (1.0 - smoothstep(p.y, p.y + p.z, l));
-        }
+    } else if (kind == 3u) {
+        let d = length(mask_chroma(rgb) - mask_chroma(p.xyz)) + 0.5 * abs(luma(rgb) - luma(p.xyz));
+        w = 1.0 - smoothstep(p.w * 0.4, p.w * 0.4 + 0.05 + p.w * 0.25, d);
+    } else {
+        let l = clamp(luma(rgb), 0.0, 1.0);
+        w = smoothstep(p.x - p.z, p.x, l) * (1.0 - smoothstep(p.y, p.y + p.z, l));
     }
     return select(w, 1.0 - w, c.head.z == 1u);
 }
 
 fn combine_weight(previous: f32, weight: f32, mode: u32) -> f32 {
-    switch mode {
-        case 1u: { return max(previous, weight); }
-        case 2u: { return previous * (1.0 - weight); }
-        case 3u: { return previous * weight; }
-        default: { return weight; }
+    var w = weight;
+    if (mode == 1u) {
+        w = max(previous, weight);
+    } else if (mode == 2u) {
+        w = previous * (1.0 - weight);
+    } else if (mode == 3u) {
+        w = previous * weight;
     }
+    return w;
 }
 
 // A mask's local adjustment with weight w; `blur`: the mask clarity plane at this pixel.
