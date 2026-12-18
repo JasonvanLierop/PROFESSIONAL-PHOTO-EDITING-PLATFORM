@@ -51,7 +51,7 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 | T15 | zlib in libraw-sys (deflate/HDR-merge DNGs) | M2 | agent | todo |
 | T28 | Tiled GPU render in pe-develop for sources above the device's buffer limit (full-size export and 100 % zoom on the GPU everywhere; T27 found llvmpipe falls back to a 16 s CPU render) | M2 | agent | in progress |
 | T29 | JPEG/WebP parity in pe-export: Rust JPEGs are ~40 % bigger than the browser's (4:4:4 at q ≥ 90) | M2 | agent | done: JPEG like Chromium/Skia (4:2:0 below q100, libjpeg box chroma), within 1 % of its size, same tables; WebP through libwebp 1.6.0 with Skia's settings: bitstream identical to Chromium's (before: 2–5× smaller and visibly worse); q100 = lossless as in browsers; libwebp notice in the About dialog |
-| T30 | iOS build on the Intel runner (simulator arch), then commit `src-tauri/gen/apple` (T16) | M1 | boss | in progress |
+| T30 | iOS build on the Intel runner (simulator arch), then commit `src-tauri/gen/apple` (T16) | M1 | boss | done: app-apple on `macos-15-intel` builds the universal macOS .app + .dmg (run 50397738015, 142 MB) and the unsigned iPhone .ipa (run 50402329810, 35 MB). The simulator app needs an arm64 runner (`tauri ios build` archives with the device SDK) |
 
 ## Reflection log
 
