@@ -43,6 +43,8 @@ interface ViewState {
   splitView: boolean;
   /** Position of the split view divider, 0..1 across the photo. */
   splitPosition: number;
+  /** App only: Develop's preview is rendered by the Rust engine (as exports are), not WebGL. */
+  nativePreview: boolean;
 
   setModule(module: AppModule): void;
   setLibraryView(view: LibraryView): void;
@@ -61,6 +63,7 @@ interface ViewState {
   setShowBefore(value: boolean): void;
   setSplitView(value: boolean): void;
   setSplitPosition(value: number): void;
+  setNativePreview(value: boolean): void;
 }
 
 export const PANEL_MIN_WIDTH = 220;
@@ -87,6 +90,7 @@ export const useView = create<ViewState>()(
       showBefore: false,
       splitView: false,
       splitPosition: 0.5,
+      nativePreview: true,
 
       setModule: (module) => set({ module, showBefore: false, splitView: false }),
       setLibraryView: (libraryView) => set({ libraryView }),
@@ -132,6 +136,7 @@ export const useView = create<ViewState>()(
       setShowBefore: (showBefore) => set(showBefore ? { showBefore, splitView: false } : { showBefore }),
       setSplitView: (splitView) => set(splitView ? { splitView, showBefore: false } : { splitView }),
       setSplitPosition: (value) => set({ splitPosition: Math.min(0.98, Math.max(0.02, value)) }),
+      setNativePreview: (nativePreview) => set({ nativePreview }),
     }),
     {
       name: "pep-view",
@@ -147,6 +152,7 @@ export const useView = create<ViewState>()(
         filmstripOpen: s.filmstripOpen,
         leftWidth: s.leftWidth,
         rightWidth: s.rightWidth,
+        nativePreview: s.nativePreview,
       }),
     },
   ),

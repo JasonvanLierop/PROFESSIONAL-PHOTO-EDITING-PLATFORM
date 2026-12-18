@@ -6,11 +6,14 @@ import type { ExportSettings } from "@/modules/export";
 /**
  * The Rust photo engine (native/crates, called through src-tauri/src/commands.rs) when the page
  * runs inside the installable app. `nativeEngine()` is null in a browser, which keeps the
- * WebAssembly/WebGL path. The engine holds one open photo per window; calls are queued so that
- * opening a photo and reading its pixels cannot interleave with another caller's photo.
+ * WebAssembly/WebGL path. Per window the engine keeps the photo it decoded last and the one
+ * Develop shows (`keepForPreview`); calls are queued so that decoding a photo and reading its
+ * pixels cannot interleave with another caller's photo.
  */
 
 export interface NativePhoto {
+  /** Names this decode in `render` (unique per window). */
+  id: number;
   /** Size of the full-resolution develop image. */
   width: number;
   height: number;
@@ -27,14 +30,21 @@ export interface NativeOpenOptions {
   raw: boolean;
   /** Long-side limit of the preview; omitted or Infinity for full resolution. */
   maxSize?: number;
+  /** Keep the photo for `render` (Develop's photo); other decodes then leave it in place. */
+  keepForPreview?: boolean;
 }
 
 /** RGBA8 sRGB pixels, row-major (the layout of ImageData). */
 export interface RgbaFrame {
   width: number;
   height: number;
-  data: Uint8ClampedArray;
+  data: Uint8ClampedArray<ArrayBuffer>;
+  /** Time the engine took to render it, without the transfer. */
+  renderMs: number;
 }
+
+/** A developed frame, or the settings the engine cannot do yet (it then renders nothing). */
+export type NativeRender = { frame: RgbaFrame } | { unsupported: string[] };
 
 /** What an export needs besides the photo: the page's own settings objects. */
 export interface NativeExportRequest {
@@ -54,10 +64,12 @@ export interface NativeEngineInfo {
 export interface NativeEngine {
   /** Decodes a photo to a linear Rec.2020 image of at most `maxSize` pixels on the long side. */
   decode(bytes: Uint8Array, options: NativeOpenOptions): Promise<{ image: FloatImage; photo: NativePhoto }>;
-  /** Opens a photo for `render`. */
-  open(bytes: Uint8Array, options: NativeOpenOptions): Promise<NativePhoto>;
-  /** Develops the open photo's preview. Settings the engine does not render yet are ignored. */
-  render(settings: DevelopSettings): Promise<RgbaFrame>;
+  /**
+   * Develops a photo decoded with `keepForPreview`, from a copy box-downscaled by the whole
+   * factor `downscale` (1 = the decoded size). Settings the engine cannot do yet (retouch, AI
+   * masks, …) are named instead: the caller renders those itself, so no setting is dropped.
+   */
+  render(photo: NativePhoto, settings: DevelopSettings, downscale: number): Promise<NativeRender>;
   /**
    * Exports a photo in Rust: decoded at `options.maxSize`, developed and encoded there, so only
    * the finished file crosses the IPC. Resolves to null when the engine cannot do every setting
@@ -69,7 +81,6 @@ export interface NativeEngine {
 }
 
 let queue: Promise<unknown> = Promise.resolve();
-let openPhoto: NativePhoto | null = null;
 
 /** Runs `task` after every earlier engine call has finished. */
 function exclusive<T>(task: () => Promise<T>): Promise<T> {
@@ -86,44 +97,50 @@ async function measured<T>(name: string, task: () => Promise<T>): Promise<T> {
   return result;
 }
 
-/** How a photo travels: its kind and decode size as headers, its bytes as the raw body. */
-function photoHeaders({ raw, maxSize }: NativeOpenOptions): Record<string, string> {
+/** How a photo travels: its kind, decode size and purpose as headers, its bytes as the raw body. */
+function photoHeaders({ raw, maxSize, keepForPreview }: NativeOpenOptions): Record<string, string> {
   const headers: Record<string, string> = { "x-photo-kind": raw ? "raw" : "image" };
   if (maxSize !== undefined && Number.isFinite(maxSize)) headers["x-max-size"] = String(Math.max(1, Math.round(maxSize)));
+  if (keepForPreview) headers["x-keep-for-preview"] = "1";
   return headers;
 }
 
-async function openNow(bytes: Uint8Array, options: NativeOpenOptions): Promise<NativePhoto> {
-  // A Uint8Array argument travels as the raw request body (no JSON, no copy into an array).
-  openPhoto = null;
-  openPhoto = await invoke<NativePhoto>("open_photo", bytes, { headers: photoHeaders(options) });
-  return openPhoto;
-}
+/** Bytes before a frame's pixels: width, height (u32) and render time in ms (f32), little-endian. */
+const FRAME_HEADER_BYTES = 12;
 
-function requireOpen(): NativePhoto {
-  if (!openPhoto) throw new Error("No photo is open in the native engine.");
-  return openPhoto;
+/** Reads a frame as `render_preview` sends it (src-tauri/src/commands.rs, `encode_frame`). */
+export function readFrame(buffer: ArrayBuffer): RgbaFrame {
+  if (buffer.byteLength < FRAME_HEADER_BYTES) throw new Error("The native engine returned a truncated frame.");
+  const header = new DataView(buffer, 0, FRAME_HEADER_BYTES);
+  const width = header.getUint32(0, true);
+  const height = header.getUint32(4, true);
+  const data = new Uint8ClampedArray(buffer, FRAME_HEADER_BYTES);
+  if (data.length !== width * height * 4) throw new Error("The native engine returned a frame of the wrong size.");
+  return { width, height, data, renderMs: header.getFloat32(8, true) };
 }
 
 const engine: NativeEngine = {
   decode: (bytes, options) =>
     exclusive(() =>
       measured("decode", async () => {
-        const photo = await openNow(bytes, options);
+        // A Uint8Array argument travels as the raw request body (no JSON, no copy into an array).
+        const photo = await invoke<NativePhoto>("open_photo", bytes, { headers: photoHeaders(options) });
         // Linear Rec.2020 RGB, 16 bits: LibRaw's output format, converted as the WebAssembly path does.
         const samples = new Uint16Array(await invoke<ArrayBuffer>("preview_pixels"));
         if (samples.length !== photo.previewWidth * photo.previewHeight * 3) throw new Error("The native engine returned a preview of the wrong size.");
         return { image: linear16ToWorking(samples, photo.previewWidth, photo.previewHeight, "rec2020"), photo };
       }),
     ),
-  open: (bytes, options) => exclusive(() => measured("open", () => openNow(bytes, options))),
-  render: (settings) =>
+  render: (photo, settings, downscale) =>
     exclusive(() =>
       measured("render", async () => {
-        const { previewWidth: width, previewHeight: height } = requireOpen();
-        const data = new Uint8ClampedArray(await invoke<ArrayBuffer>("render_preview", { settings }));
-        if (data.length !== width * height * 4) throw new Error("The native engine returned a frame of the wrong size.");
-        return { width, height, data };
+        // Pixels arrive as raw bytes, the settings it cannot do as a JSON list.
+        const answer = await invoke<ArrayBuffer | string[]>("render_preview", { photo: photo.id, settings, downscale });
+        if (Array.isArray(answer)) return { unsupported: answer };
+        const frame = readFrame(answer);
+        // The engine's share of the call; the rest is the transfer.
+        performance.measure("nativeEngine.render.engine", { end: performance.now(), duration: frame.renderMs });
+        return { frame };
       }),
     ),
   exportPhoto: (bytes, options, request) =>

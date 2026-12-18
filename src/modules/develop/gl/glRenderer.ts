@@ -57,10 +57,19 @@ interface Target {
   height: number;
 }
 
+/**
+ * Whether `canvas` (by default: this device) can run the renderer. Without a canvas an
+ * OffscreenCanvas is tried first, then a canvas element: WebKitGTK (the Linux app) offers WebGL2
+ * on canvas elements only.
+ */
 export function isWebGlSupported(canvas?: HTMLCanvasElement | OffscreenCanvas): boolean {
+  if (canvas) return rendersToFloat(canvas);
+  return (typeof OffscreenCanvas !== "undefined" && rendersToFloat(new OffscreenCanvas(1, 1))) || (typeof document !== "undefined" && rendersToFloat(document.createElement("canvas")));
+}
+
+function rendersToFloat(canvas: HTMLCanvasElement | OffscreenCanvas): boolean {
   try {
-    const c = canvas ?? (typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(1, 1) : document.createElement("canvas"));
-    const gl = c.getContext("webgl2") as WebGL2RenderingContext | null;
+    const gl = canvas.getContext("webgl2") as WebGL2RenderingContext | null;
     return !!gl && !!gl.getExtension("EXT_color_buffer_float");
   } catch {
     return false;
