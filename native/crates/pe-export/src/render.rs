@@ -32,9 +32,16 @@ pub struct Rendered {
 
 /// Develops `source` (described by `ctx`) with `settings`. With `allow_gpu` the GPU renders
 /// when one is available and large enough for the image; otherwise the CPU does.
+///
+/// Auto white balance and auto CA use the measurements in `ctx.auto`. Callers that downscale the
+/// decoded photo for the render measure it before that, as Develop measures its own decode
+/// (`ctx.auto.measure_for(settings, &decoded)`); what is still missing is measured on `source`
+/// here, so those corrections are never left out.
 pub fn render(source: &LinearImage, ctx: &RenderContext, settings: &DevelopSettings, allow_gpu: bool) -> Rendered {
     let start = Instant::now();
-    let params = build_render_params(settings, ctx);
+    let mut ctx = ctx.clone();
+    ctx.auto.measure_for(settings, source);
+    let params = build_render_params(settings, &ctx);
     let (width, height) = params.output_size();
     let ms = || start.elapsed().as_secs_f64() * 1e3;
     let mut gpu_problem = None;
@@ -84,6 +91,24 @@ mod tests {
         let out = render(&ramp(8, 4), &RenderContext::new(false, 8, 4), &settings, false);
         assert_eq!((out.encoded.width, out.encoded.height, out.encoded.data.len()), (4, 4, 4 * 4 * 3));
         assert_eq!((out.renderer.as_str(), out.gpu_problem), ("CPU", None));
+    }
+
+    #[test]
+    fn auto_white_balance_is_never_left_out() {
+        let warm = LinearImage { width: 4, height: 2, data: [0.27, 0.18, 0.11, 1.0].repeat(8) };
+        let mut auto = DevelopSettings::default();
+        auto.white_balance.mode = "auto".into();
+        let is_neutral = |ctx: &RenderContext, settings: &DevelopSettings| {
+            let [r, g, b] = render(&warm, ctx, settings, false).encoded.data[..3] else { unreachable!() };
+            (r - g).abs() < 0.01 && (b - g).abs() < 0.01
+        };
+        assert!(!is_neutral(&RenderContext::new(false, 4, 2), &DevelopSettings::default()), "the source is warm");
+        // Measured by the caller (on the decoded photo), or here when the caller did not.
+        let mut measured = RenderContext::new(false, 4, 2);
+        measured.auto.measure_for(&auto, &warm);
+        assert!(measured.auto.white_balance.is_some());
+        assert!(is_neutral(&measured, &auto));
+        assert!(is_neutral(&RenderContext::new(false, 4, 2), &auto));
     }
 
     #[test]

@@ -224,7 +224,8 @@ fn run(mut a: Args) -> Result<(), String> {
         }
         size = Some(target);
     }
-    // Auto white balance and auto CA measure the photo as Develop sees it (see auto.rs).
+    // Auto white balance and auto CA measure the photo as Develop sees it (see auto.rs): as
+    // decoded, before it is downscaled (pe_export::render would measure the smaller copy).
     let mut auto = AutoAnalysis::default();
     auto.measure_for(&a.settings, &full);
     let t = Instant::now();

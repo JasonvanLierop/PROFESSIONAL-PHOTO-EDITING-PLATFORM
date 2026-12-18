@@ -2,6 +2,7 @@
 //! to a linear Rec.2020 preview and develops that preview with the page's develop settings.
 //! Independent of Tauri, so it is tested here directly; `commands.rs` exposes it to the page.
 
+use pe_develop::auto::AutoAnalysis;
 use pe_develop::params::RenderContext;
 use pe_develop::preview::{Frame, PreviewRenderer};
 use pe_develop::settings::DevelopSettings;
@@ -48,8 +49,10 @@ pub struct Decoded {
 
 /// Decodes `bytes` to at most `max_size` pixels on the long side (`None`: full resolution).
 /// Half-size decoding and the downscaled size follow the web app's `decodeForDevelop`, so the
-/// page gets the same image size from either decoder.
-pub fn decode(bytes: &[u8], kind: PhotoKind, max_size: Option<u32>) -> Result<Decoded, String> {
+/// page gets the same image size from either decoder. With `auto_for`, what those settings need
+/// for Auto white balance and auto CA is measured on the image as decoded, before it is
+/// downscaled, as Develop measures its decode (`context.auto`).
+pub fn decode(bytes: &[u8], kind: PhotoKind, max_size: Option<u32>, auto_for: Option<&DevelopSettings>) -> Result<Decoded, String> {
     let max_size = max_size.map(|s| s.max(1));
     let half_size = kind == PhotoKind::Raw && max_size.is_some_and(|s| s <= HALF_SIZE_LIMIT);
     let photo = match kind {
@@ -59,6 +62,10 @@ pub fn decode(bytes: &[u8], kind: PhotoKind, max_size: Option<u32>) -> Result<De
     .map_err(|e| e.to_string())?;
     let scale = if half_size { 2 } else { 1 };
     let (width, height) = (photo.image.width * scale, photo.image.height * scale);
+    let mut auto = AutoAnalysis::default();
+    if let Some(settings) = auto_for {
+        auto.measure_for(settings, &photo.image);
+    }
     let image = match max_size {
         Some(size) => box_downscale(photo.image, size),
         None => photo.image,
@@ -72,7 +79,7 @@ pub fn decode(bytes: &[u8], kind: PhotoKind, max_size: Option<u32>) -> Result<De
         model: photo.info.model,
         decode_ms: photo.decode_ms,
     };
-    let context = RenderContext { full_width: width, full_height: height, ..RenderContext::new(photo.is_raw, image.width, image.height) };
+    let context = RenderContext { full_width: width, full_height: height, auto, ..RenderContext::new(photo.is_raw, image.width, image.height) };
     Ok(Decoded { image, context, opened })
 }
 
@@ -87,7 +94,8 @@ impl Session {
     /// Decodes `bytes` and keeps a preview of at most `max_size` pixels on the long side
     /// (`None`: full resolution) for rendering. Replaces the previous photo.
     pub fn open(&mut self, bytes: &[u8], kind: PhotoKind, max_size: Option<u32>) -> Result<OpenedPhoto, String> {
-        let Decoded { image, context, opened } = decode(bytes, kind, max_size)?;
+        // The renderer measures for Auto white balance and auto CA itself, when settings ask.
+        let Decoded { image, context, opened } = decode(bytes, kind, max_size, None)?;
         self.renderer.set_source(image, context);
         Ok(opened)
     }
@@ -186,6 +194,16 @@ mod tests {
         let small = box_downscale(image(5, 1), 3);
         let reds: Vec<f32> = small.data.chunks(4).map(|p| p[0]).collect();
         assert_eq!(reds, [0.5, 2.5, 4.0]);
+    }
+
+    #[test]
+    fn measures_for_auto_corrections_only_when_settings_need_it() {
+        let mut auto = DevelopSettings::default();
+        auto.white_balance.mode = "auto".into();
+        let measured = |settings: Option<&DevelopSettings>| decode(&png(), PhotoKind::Image, Some(2), settings).unwrap().context.auto;
+        assert!(measured(Some(&auto)).white_balance.is_some());
+        assert_eq!(measured(Some(&DevelopSettings::default())), AutoAnalysis::default());
+        assert_eq!(measured(None), AutoAnalysis::default());
     }
 
     #[test]

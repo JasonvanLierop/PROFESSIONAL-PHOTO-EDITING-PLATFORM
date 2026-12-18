@@ -92,9 +92,10 @@ keeps its WebAssembly/WebGL path. Today it is wired into `decodeForDevelop`
   with `pe_export::render` (GPU, CPU when the GPU is missing or too small; a size the GPU refused
   once is not tried again) and encoded with `pe-export`; only the finished file goes back, and the
   page saves it as before (download or folder). It runs outside the window's session, so the open
-  photo stays as it is. Settings it cannot do yet (watermark, AI masks, retouch, background,
-  creative effects, auto white balance, auto CA) are named by `prepare_export` before the photo is
-  sent, and the page then exports in the browser: no setting is dropped. Non-RAW photos keep the
+  photo stays as it is. Auto white balance and auto CA are measured on the photo as decoded,
+  before it is downscaled, as Develop measures its decode. Settings it cannot do yet (watermark,
+  AI masks, retouch, background) are named by `prepare_export` before the photo is sent, and the
+  page then exports in the browser: no setting is dropped. Non-RAW photos keep the
   browser export, as they keep the browser decoder. Known difference: Dehaze measures its haze
   from the export's source instead of Develop's preview (the browser export decodes a second time
   for that), which can shift a strong Dehaze slightly.

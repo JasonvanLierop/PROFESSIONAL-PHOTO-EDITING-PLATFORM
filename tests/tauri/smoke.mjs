@@ -188,13 +188,15 @@ const closeDialog = () => run("[...document.querySelectorAll('[role=dialog] butt
  * the settings), and returns both files as the page would download them.
  */
 async function checkNativeExport() {
-  // The guards of the export commands, called directly.
+  // The guards of the export commands, called directly. Auto corrections and creative looks are
+  // rendered in Rust; a watermark is not yet.
   const guards = await run(`
     const invoke = window.__TAURI_INTERNALS__.invoke;
-    const unsupported = await invoke('prepare_export', { develop: {}, export: { watermark: { enabled: true } }, metadata: {} });
+    const develop = { whiteBalance: { mode: 'auto' }, optics: { chromaticAberration: 100 }, creative: { glow: { amount: 40 } } };
+    const unsupported = await invoke('prepare_export', { develop, export: { watermark: { enabled: true } }, metadata: {} });
     const unprepared = await invoke('export_photo', new Uint8Array(4), { headers: { 'x-photo-kind': 'raw' } }).then(() => 'exported', (e) => String(e));
     return { unsupported, unprepared };`);
-  check("prepare_export names what Rust cannot do", guards.unsupported, (u) => Array.isArray(u) && u.join() === "export.watermark");
+  check("prepare_export names only what Rust cannot do", guards.unsupported, (u) => Array.isArray(u) && u.join() === "export.watermark");
   check("export_photo needs prepare_export first", guards.unprepared, (e) => /prepare_export first/.test(e));
 
   // Downloads are captured instead of saved: downloadBlob (src/lib/download.ts) clicks a link.
