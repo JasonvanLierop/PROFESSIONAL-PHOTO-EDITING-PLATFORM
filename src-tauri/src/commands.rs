@@ -9,20 +9,22 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use pe_develop::settings::DevelopSettings;
+use pe_develop::preview::Frame;
 use serde::Serialize;
 use serde_json::Value;
 use tauri::http::HeaderMap;
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::{State, Webview};
 
-use crate::engine::{OpenedPhoto, PhotoKind, Session};
+use crate::engine::{supported_settings, PhotoKind, Session, SessionPhoto};
 use crate::export::{self, ExportRequest};
 
 /// Header of `open_photo`: "raw" or "image".
 const KIND_HEADER: &str = "x-photo-kind";
 /// Optional header of `open_photo`: long-side limit of the preview; absent for full resolution.
 const MAX_SIZE_HEADER: &str = "x-max-size";
+/// Optional header of `open_photo`: "1" keeps the photo for `render_preview` (Develop's photo).
+const KEEP_HEADER: &str = "x-keep-for-preview";
 
 /// One engine session per window, by window label.
 #[derive(Default)]
@@ -62,6 +64,11 @@ async fn run_blocking<T: Send + 'static>(session: Arc<Mutex<Session>>, work: imp
     blocking(move || work(&mut lock(&session))).await
 }
 
+/// Whether `open_photo`'s headers ask to keep the photo for `render_preview`.
+fn keeps_for_preview(headers: &HeaderMap) -> bool {
+    headers.get(KEEP_HEADER).is_some_and(|v| v == "1")
+}
+
 /// The photo kind and preview size from `open_photo`'s headers.
 fn parse_open_headers(headers: &HeaderMap) -> Result<(PhotoKind, Option<u32>), String> {
     let header = |name| headers.get(name).map(|v| v.to_str().map_err(|_| format!("invalid {name} header")));
@@ -74,27 +81,49 @@ fn parse_open_headers(headers: &HeaderMap) -> Result<(PhotoKind, Option<u32>), S
     Ok((kind, max_size))
 }
 
-/// Opens a photo from its bytes (the request body) and keeps its preview for this window.
+/// Opens a photo from its bytes (the request body) for this window: for `preview_pixels`, and
+/// with the header `x-keep-for-preview: 1` for `render_preview` too.
 #[tauri::command]
-pub async fn open_photo(request: Request<'_>, webview: Webview, engines: State<'_, Engines>) -> Result<OpenedPhoto, String> {
+pub async fn open_photo(request: Request<'_>, webview: Webview, engines: State<'_, Engines>) -> Result<SessionPhoto, String> {
     let InvokeBody::Raw(bytes) = request.body() else { return Err("open_photo expects the photo's bytes as the request body".into()) };
     let (kind, max_size) = parse_open_headers(request.headers())?;
+    let keep = keeps_for_preview(request.headers());
     // The body is borrowed from the request; the blocking task needs its own copy.
     let bytes = bytes.clone();
-    with_session(&engines, &webview, move |session| session.open(&bytes, kind, max_size)).await
+    with_session(&engines, &webview, move |session| session.open(&bytes, kind, max_size, keep)).await
 }
 
-/// The open preview as linear Rec.2020 RGB u16 (see `Session::preview_pixels`).
+/// The last opened photo as linear Rec.2020 RGB u16 (see `Session::preview_pixels`).
 #[tauri::command]
 pub async fn preview_pixels(webview: Webview, engines: State<'_, Engines>) -> Result<Response, String> {
     with_session(&engines, &webview, |session| session.preview_pixels().map(Response::new)).await
 }
 
-/// Develops the open preview with `settings` (the page's `DevelopSettings` JSON); returns RGBA8
-/// sRGB pixels at the preview size. Settings this engine does not render yet are ignored.
+/// Develops the photo kept for the preview (`photo`: its id from `open_photo`) with `settings`
+/// (the page's `DevelopSettings` JSON), downscaled by the whole factor `downscale`. Returns the
+/// frame as raw bytes (`encode_frame`), or, rendering nothing, the settings Rust cannot do yet as
+/// a JSON list: the page then renders the preview itself, so no setting is dropped.
 #[tauri::command]
-pub async fn render_preview(settings: DevelopSettings, webview: Webview, engines: State<'_, Engines>) -> Result<Response, String> {
-    with_session(&engines, &webview, move |session| session.render(&settings).map(|frame| Response::new(frame.rgba))).await
+pub async fn render_preview(photo: u64, settings: Value, downscale: u32, webview: Webview, engines: State<'_, Engines>) -> Result<Response, String> {
+    let settings = match supported_settings(settings) {
+        Ok(settings) => settings,
+        Err(unsupported) => return Ok(Response::new(serde_json::to_string(&unsupported).map_err(|e| e.to_string())?)),
+    };
+    with_session(&engines, &webview, move |session| session.render(photo, &settings, downscale).map(|frame| Response::new(encode_frame(&frame)))).await
+}
+
+/// Size of the header `encode_frame` puts before the pixels.
+const FRAME_HEADER_BYTES: usize = 12;
+
+/// A frame for the page: width and height (u32) and the render time in ms (f32), little-endian,
+/// then the RGBA8 rows.
+fn encode_frame(frame: &Frame) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(FRAME_HEADER_BYTES + frame.rgba.len());
+    bytes.extend_from_slice(&frame.width.to_le_bytes());
+    bytes.extend_from_slice(&frame.height.to_le_bytes());
+    bytes.extend_from_slice(&(frame.total_ms as f32).to_le_bytes());
+    bytes.extend_from_slice(&frame.rgba);
+    bytes
 }
 
 /// Checks an export's settings (the page's `DevelopSettings`, `ExportSettings` and the photo's
@@ -157,6 +186,23 @@ mod tests {
     fn reads_the_kind_and_size_headers() {
         assert_eq!(parse_open_headers(&headers(&[(KIND_HEADER, "raw"), (MAX_SIZE_HEADER, "2560")])), Ok((PhotoKind::Raw, Some(2560))));
         assert_eq!(parse_open_headers(&headers(&[(KIND_HEADER, "image")])), Ok((PhotoKind::Image, None)));
+    }
+
+    #[test]
+    fn keeps_a_photo_for_the_preview_only_when_asked() {
+        assert!(keeps_for_preview(&headers(&[(KIND_HEADER, "raw"), (KEEP_HEADER, "1")])));
+        assert!(!keeps_for_preview(&headers(&[(KIND_HEADER, "raw")])));
+        assert!(!keeps_for_preview(&headers(&[(KEEP_HEADER, "yes")])));
+    }
+
+    #[test]
+    fn frames_carry_their_size_and_render_time_before_the_pixels() {
+        let frame = Frame { width: 2, height: 1, rgba: vec![1, 2, 3, 255, 4, 5, 6, 255], total_ms: 12.5, compute_ms: 10.0, readback_ms: 1.0 };
+        let bytes = encode_frame(&frame);
+        assert_eq!(bytes.len(), FRAME_HEADER_BYTES + 8);
+        assert_eq!(&bytes[..8], &[2, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(f32::from_le_bytes(bytes[8..12].try_into().unwrap()), 12.5);
+        assert_eq!(&bytes[12..], &frame.rgba[..]);
     }
 
     #[test]

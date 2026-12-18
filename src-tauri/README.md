@@ -63,14 +63,15 @@ Inside the app, RAW files are decoded by the Rust core (`native/crates`: `pe-raw
 0.23, `pe-develop`) instead of LibRaw compiled to WebAssembly. The page uses it through
 `src/lib/nativeEngine.ts`, which is `null` in a browser (and on Android, below), so the web build
 keeps its WebAssembly/WebGL path. Today it is wired into `decodeForDevelop`
-(`src/modules/import/decode.ts`), the RAW decode for Develop and Auto Tone, and into `exportPhoto`
+(`src/modules/import/decode.ts`), the RAW decode for Develop and Auto Tone, into Develop's preview
+of RAW photos (`src/components/develop/nativePreview.ts`, below), and into `exportPhoto`
 (`src/modules/export/exportPhoto.ts`), which exports RAW photos in Rust (below).
 
 | Command | In | Out |
 | ------- | -- | --- |
-| `open_photo` | the photo's bytes as the raw request body; headers `x-photo-kind: raw\|image`, optional `x-max-size` | JSON: full and preview size, camera, decode time |
+| `open_photo` | the photo's bytes as the raw request body; headers `x-photo-kind: raw\|image`, optional `x-max-size`, `x-keep-for-preview: 1` (Develop's photo, kept for `render_preview`) | JSON: id, full and preview size, camera, decode time |
 | `preview_pixels` | – | raw bytes: the preview, linear Rec.2020 RGB `u16` (LibRaw's output format) |
-| `render_preview` | `{ settings }`: the page's `DevelopSettings` JSON | raw bytes: RGBA8 sRGB at preview size, GPU (wgpu) or CPU |
+| `render_preview` | `{ photo, settings, downscale }`: the kept photo's id, the page's `DevelopSettings`, a whole factor 1–16 | raw bytes: width and height (`u32`), render time in ms (`f32`), little-endian, then RGBA8 sRGB at the preview size divided by `downscale`, GPU (wgpu) or CPU; or JSON: the settings it cannot do yet (nothing rendered) |
 | `prepare_export` | `{ develop, export, metadata }`: the page's `DevelopSettings`, `ExportSettings` and the photo's `PhotoMetadata` | JSON: the settings the Rust export cannot do yet (empty: kept for `export_photo`) |
 | `export_photo` | the photo's bytes as the raw body, `open_photo`'s headers (`x-max-size`: the long side to decode at) | raw bytes: the encoded file (JPEG/PNG/TIFF/WebP with ICC profile, EXIF, XMP) |
 | `engine_info` | – | JSON: renderer (GPU name or "CPU"), why the GPU is not used, LibRaw version |
@@ -79,14 +80,33 @@ keeps its WebAssembly/WebGL path. Today it is wired into `decodeForDevelop`
   the bytes. The app needs no file-system access, and the page cannot make it read any other
   file; a path from the page would have to be checked against what the user picked, which a
   dialog plugin and scope would have to enforce.
-- **One session per window**, freed when the window closes. Work runs on Tauri's blocking thread
-  pool, never on the main thread; `nativeEngine.ts` queues calls so that one caller's open and
-  pixels cannot interleave with another's.
+- **One session per window**, freed when the window closes. It keeps the photo decoded last (for
+  `preview_pixels`) and Develop's photo (for `render_preview`), so decoding another photo, for
+  example for Auto Tone, does not replace the one Develop shows. Work runs on Tauri's blocking
+  thread pool, never on the main thread; `nativeEngine.ts` queues calls so that one caller's open
+  and pixels cannot interleave with another's.
 - **GPU with CPU fallback** (`pe_develop::preview::PreviewRenderer`, shared with `pe-ffi`): the GPU
   is opened at the first render, and the CPU renderer takes over when there is none.
-- `render_preview` renders what `pe-develop` supports so far (light, colour, curves, mixer,
-  grading, vignette, grain, profiles; no crop, detail or masks yet), so the Develop view still
-  renders with WebGL. It moves to Rust as those stages are ported (`native/PROGRESS.md`, M3).
+- **Develop's preview in Rust** (`src/components/develop/nativePreview.ts`, used by `Viewport`): a
+  RAW photo's preview comes from the engine that exports it, so the preview shows what the export
+  will contain. The engine renders no more pixels than the screen shows (the 2560 px preview
+  downscaled by the largest whole factor that still gives every device pixel its own pixel) and one
+  frame at a time: settings that change while a frame renders replace the ones waiting, so frames
+  are dropped, never queued. Frames travel as raw bytes, not JSON. The histogram, the colour
+  pickers and the catalog thumbnail read the frame on screen (the thumbnail asks for one at full
+  preview size). The **Rust** button in the viewport's status bar (app only, remembered) switches
+  back to WebGL.
+- **WebGL takes over by itself**, frame by frame, when `render_preview` names settings it cannot do
+  yet (retouch, background, AI masks: the check `prepare_export` uses, so no setting is dropped) or
+  fails, and for what needs the browser's renderer: a mask overlay (the colour pickers read the
+  photo without it at once), the before side of the split view, zoom beyond the preview's
+  resolution (the full-resolution window) and non-RAW photos (decoded in the browser). Known
+  difference: when the frame is downscaled, Dehaze measures its haze on the downscaled source,
+  which can shift a strong Dehaze slightly between zoom levels; auto white balance and auto CA are
+  measured on the whole preview.
+- **WebGL in WebKitGTK.** The Linux web view offers WebGL2 on canvas elements only, not on an
+  `OffscreenCanvas`, so `isWebGlSupported` tries both. Before, Develop in the Linux app silently
+  used the CPU renderer on a 1024 px copy.
 - **Export in Rust** (`src/export.rs`): the photo is decoded at the size the export needs (the page
   chooses it as for its own export: full size, or twice the target when downsizing), developed
   with `pe_export::render` (GPU, CPU when the GPU is missing or too small; a size the GPU refused
@@ -113,8 +133,22 @@ Without the RAW samples (`npm run fixtures`) the RAW test in `src/engine.rs` pri
 
 **Measured** (Linux container, 4 cores, llvmpipe, Canon 5D Mark II CR2, same web view; the smoke
 test prints these): Develop decode (half size, 1409 × 938) 0.9 s through the engine vs 1.0–1.2 s
-with WebAssembly; one rendered frame incl. transfer ≈ 80–100 ms, like WebGL on llvmpipe. The full-
-resolution decode (export) is slower through the engine, 5.5 s vs 3.3 s: LibRaw itself takes 2.2 s,
+with WebAssembly. Develop's preview, Exposure slider in the app's window (1280 × 800), RAW defaults,
+idle machine, medians of 4 interleaved rounds each:
+
+| Preview | Frame | Slider tick → frame | Drag | Longest gap | `render_preview`: render + transfer |
+| ------- | ----- | ------------------- | ---- | ----------- | ----------------------------------- |
+| WebGL | 1409 × 938 | 139 ms | 8.1 frames/s | 131 ms | – |
+| Rust, fitted (downscale 2) | 705 × 469 | 64 ms | 22.9 frames/s | 66 ms | 28 + 14 ms |
+| Rust, same frame size | 1409 × 938 | 119 ms | 8.3 frames/s | 160 ms | 79 + 33 ms |
+
+At load 7–10 the picture is the same (fitted 140 vs 405 ms per tick, same size 323 vs 408 ms). The
+transfer is the cost: WebKitGTK reads a custom-protocol response in 8 KiB chunks, 6–12 ms per MB
+of RGBA here. With a real GPU, where WebGL renders in a few milliseconds, a full-size frame (a
+HiDPI screen, or zoomed in: 5–17 MB) would make Rust slower than WebGL on Linux; macOS and
+Windows are not measured yet.
+
+The full-resolution decode (export) is slower through the engine, 5.5 s vs 3.3 s: LibRaw itself takes 2.2 s,
 but WebKitGTK's IPC moves only ~55 MB/s, and 21 MP of 16-bit RGB are 127 MB. That is why exports
 stay in Rust. A JPEG export with the RAW defaults (sharpening, colour noise reduction), measured
 while other builds kept the load at 8–11: full size 22 s in Rust (decode 3.8 s, render 16 s,
@@ -243,8 +277,13 @@ workflow generates it and uploads it as the artefact `ios-xcode-project`.
 
 ## Not done yet
 
-- RAW decoding for Develop runs in Rust; import previews (embedded JPEGs via LibRaw WebAssembly)
-  and the develop rendering still run in the web view (WebGL2 + WebAssembly). They move to the
+- RAW decoding and the preview of RAW photos in Develop run in Rust; import previews (embedded
+  JPEGs via LibRaw WebAssembly), the before side of the split view, the full-resolution window at
+  high zoom and non-RAW photos still run in the web view (WebGL2 + WebAssembly). They move to the
   Rust core in `native/crates` step by step (docs/NATIVE_PLAN.md §10).
+- Faster frame transfer, needed before HiDPI screens and real GPUs (see Measured): send only the
+  visible part when zoomed in, and a transport without WebKitGTK's 8 KiB chunks.
+- The browser export probes WebGL on an `OffscreenCanvas`, so in the Linux app it renders on the
+  CPU: slower for non-RAW photos and for RAW exports with a setting Rust cannot do yet.
 - Android, Windows, macOS and iOS builds exist only in CI (this build machine has no Android SDK,
   MSVC or Xcode) and are unproven until those workflows have passed; Linux is also tested locally.

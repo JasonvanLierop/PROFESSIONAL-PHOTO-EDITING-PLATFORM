@@ -8,10 +8,11 @@
 // on the device only: the catalog opens, a photo imports, the Content Security Policy blocks eval
 // and other hosts in the page, and LibRaw's worker still runs. Then the Rust engine: a RAW file
 // (tests/fixtures/raw, from `npm run fixtures`) is decoded and developed through Tauri's IPC, only
-// the engine's commands are allowed, opening the RAW in Develop decodes it in Rust, and the Export
-// dialog exports it in Rust (checked byte by byte, timed against the browser export, which it must
-// match). Uses the WebDriver protocol over fetch, so it needs no test framework. Writes a
-// screenshot to test-results/tauri-smoke.png.
+// the engine's commands are allowed, opening the RAW in Develop decodes it in Rust, Develop's
+// preview is rendered in Rust while a slider moves (and in the browser for a setting Rust cannot
+// do yet), and the Export dialog exports it in Rust (checked byte by byte, timed against the
+// browser export, which it must match). Uses the WebDriver protocol over fetch, so it needs no test
+// framework. Writes a screenshot to test-results/tauri-smoke.png.
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -122,21 +123,24 @@ async function checkRustEngine() {
     const invoke = window.__TAURI_INTERNALS__.invoke;
     const bytes = new Uint8Array(await document.querySelector('[data-testid=import-file-input]').files[0].arrayBuffer());
     let t = performance.now();
-    const photo = await invoke('open_photo', bytes, { headers: { 'x-photo-kind': 'raw', 'x-max-size': '2560' } });
+    const photo = await invoke('open_photo', bytes, { headers: { 'x-photo-kind': 'raw', 'x-max-size': '2560', 'x-keep-for-preview': '1' } });
     const openMs = performance.now() - t;
     t = performance.now();
     const pixels = await invoke('preview_pixels');
     const pixelsMs = performance.now() - t;
-    const info = await invoke('engine_info');
     const settings = { light: { exposure: 0 } };
     const renderMs = [];
     let frame;
     for (let i = 0; i < 6; i++) {
       settings.light.exposure = i / 5;
       t = performance.now();
-      frame = await invoke('render_preview', { settings });
+      frame = await invoke('render_preview', { photo: photo.id, settings, downscale: 1 });
       renderMs.push(performance.now() - t);
     }
+    const info = await invoke('engine_info');
+    const half = await invoke('render_preview', { photo: photo.id, settings, downscale: 2 });
+    const header = (buffer) => [new DataView(buffer).getUint32(0, true), new DataView(buffer).getUint32(4, true)];
+    const unsupported = await invoke('render_preview', { photo: photo.id, settings: { retouch: [{ kind: 'heal' }] }, downscale: 1 });
     const notAllowed = await invoke('plugin:window|close').then(() => 'allowed', (e) => String(e));
     const badRequest = await invoke('open_photo', { path: '/etc/passwd' }).then(() => 'accepted', (e) => String(e));
     // For comparison: the browser build's decoder (LibRaw WebAssembly, settings of rawDecoder.ts).
@@ -147,7 +151,7 @@ async function checkRustEngine() {
     await raw.imageData();
     const wasmMs = performance.now() - t;
     raw.dispose();
-    return { photo, openMs, pixelsMs, wasmMs, pixelBytes: pixels.byteLength, frameBytes: frame.byteLength, renderMs, info, notAllowed, badRequest };`);
+    return { photo, openMs, pixelsMs, wasmMs, pixelBytes: pixels.byteLength, frameBytes: frame.byteLength, frameSize: header(frame), halfSize: header(half), unsupported, renderMs, info, notAllowed, badRequest };`);
   if (typeof direct === "string") throw new Error(direct);
   const { photo, info } = direct;
   console.log(`     engine: ${info.renderer}${info.gpuProblem ? ` (GPU: ${info.gpuProblem})` : ""}, LibRaw ${info.librawVersion}`);
@@ -156,7 +160,9 @@ async function checkRustEngine() {
   check("Rust engine decodes the RAW", `${photo.make} ${photo.width}×${photo.height}`, (v) => /^Canon \d{4}×\d{4}$/.test(v) && photo.width > 5000);
   check("preview is at most 2560 px", Math.max(photo.previewWidth, photo.previewHeight), (size) => size > 1000 && size <= 2560);
   check("linear preview arrives as raw u16 RGB bytes", direct.pixelBytes, photo.previewWidth * photo.previewHeight * 6);
-  check("rendered frame arrives as raw RGBA8 bytes", direct.frameBytes, photo.previewWidth * photo.previewHeight * 4);
+  check("rendered frame arrives as raw RGBA8 bytes after its size", `${direct.frameSize.join("×")} ${direct.frameBytes}`, `${photo.previewWidth}×${photo.previewHeight} ${12 + photo.previewWidth * photo.previewHeight * 4}`);
+  check("render_preview renders downscaled frames", direct.halfSize.join("×"), `${Math.ceil(photo.previewWidth / 2)}×${Math.ceil(photo.previewHeight / 2)}`);
+  check("render_preview names the settings Rust cannot do yet", direct.unsupported, (u) => Array.isArray(u) && u.join() === "retouch");
   check("other commands are not allowed", direct.notAllowed, (e) => /not allowed/i.test(e));
   check("open_photo takes bytes, not paths", direct.badRequest, (e) => /expects the photo's bytes/.test(e));
 
@@ -169,6 +175,7 @@ async function checkRustEngine() {
   const decode = await run("return performance.getEntriesByName('nativeEngine.decode')[0].duration");
   console.log(`     Develop: RAW decoded by the Rust engine in ${decode.toFixed(0)} ms (open + transfer)`);
   check("Develop decodes the RAW in Rust", decode > 0, true);
+  await checkNativePreview();
 
   await checkNativeExport();
   await run("document.querySelector('[data-testid=open-about]').click(); return true");
@@ -177,6 +184,67 @@ async function checkRustEngine() {
   );
   await closeDialog();
   check("no Content Security Policy violations", await run("return window.cspViolations"), (v) => Array.isArray(v) && v.length === 0);
+}
+
+/**
+ * Develop's preview in Rust: a drag of the Exposure slider is rendered by the engine (the frame on
+ * screen changes, the WebGL canvas draws nothing), and a heal spot, which Rust cannot do yet, is
+ * rendered by WebGL instead.
+ */
+async function checkNativePreview() {
+  const engine = "return document.querySelector('[data-testid=viewport]').dataset.previewEngine";
+  await waitFor("the first frame from Rust", `${engine} === 'native'`);
+  const drag = await run(`
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const canvas = document.querySelector('[data-testid=native-canvas]');
+    const pixels = () => canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+    const before = pixels();
+    const gl = document.querySelector('[data-testid=develop-canvas]').getContext('webgl2');
+    let webglDraws = 0;
+    const draw = gl.drawArrays.bind(gl);
+    gl.drawArrays = (...args) => { webglDraws++; return draw(...args); };
+    const slider = [...document.querySelectorAll('input[type=range]')].find((i) => i.labels[0]?.textContent.trim() === 'Exposure');
+    if (!slider) throw new Error('no Exposure slider');
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    const renders = () => performance.getEntriesByName('nativeEngine.render').length;
+    const start = renders();
+    for (let i = 1; i <= 30; i++) {
+      setValue.call(slider, String(i / 20));
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+      await sleep(16);
+    }
+    while (renders() === start || document.querySelector('[data-testid=viewport]').dataset.previewEngine !== 'native') await sleep(20);
+    await sleep(1500); // the last frame
+    const after = pixels();
+    let changed = 0;
+    for (let i = 0; i < after.length; i += 4) if (after[i] !== before[i]) changed++;
+    delete gl.drawArrays;
+    const total = performance.getEntriesByName('nativeEngine.render').slice(start).map((e) => e.duration);
+    const inEngine = performance.getEntriesByName('nativeEngine.render.engine').slice(-total.length).map((e) => e.duration);
+    const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+    return { frames: total.length, changed: changed / (after.length / 4), webglDraws, size: canvas.width + '×' + canvas.height, total: median(total), inEngine: median(inEngine) };`);
+  if (typeof drag === "string") throw new Error(drag);
+  console.log(`     Develop preview in Rust: 30 slider ticks → ${drag.frames} frames of ${drag.size}, median ${drag.total.toFixed(0)} ms each (${drag.inEngine.toFixed(0)} ms rendering, the rest transfer)`);
+  check("a slider drag is rendered by Rust", drag.frames, (n) => n > 0 && n <= 30);
+  check("the frame on screen changed", drag.changed, (f) => f > 0.5);
+  check("WebGL draws nothing while Rust renders", drag.webglDraws, 0);
+
+  // A heal spot: Rust cannot do retouch yet, so WebGL renders the frame; without it Rust again.
+  await run(`
+    if (!document.querySelector('[data-testid=spot-tool]')) document.querySelector('[data-testid=healing-section] button[aria-expanded]').click();
+    return true;`);
+  await waitFor("the Healing section", "return !!document.querySelector('[data-testid=spot-tool]')");
+  await run("document.querySelector('[data-testid=spot-tool]').click(); return true");
+  await waitFor("the spot tool", "return !!document.querySelector('[data-testid=retouch-overlay]')");
+  await run(`
+    const overlay = document.querySelector('[data-testid=retouch-overlay]');
+    const r = overlay.getBoundingClientRect();
+    overlay.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 1, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }));
+    return true;`);
+  await waitFor("WebGL to render the heal spot", `${engine} === 'browser'`);
+  check("a setting Rust cannot do is rendered by WebGL", await run("return !document.querySelector('[data-testid=develop-canvas]').classList.contains('invisible')"), true);
+  await run("document.querySelector('[data-testid=clear-spots]').click(); document.querySelector('[data-testid=spot-tool]').click(); return true");
+  await waitFor("Rust to render again without the spot", `${engine} === 'native'`);
 }
 
 /** Closes the open dialog with its Done button. */

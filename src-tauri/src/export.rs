@@ -7,14 +7,13 @@
 
 use std::time::Instant;
 
-use pe_develop::masks::AiPlanes;
 use pe_develop::params::{build_render_params, RenderContext};
-use pe_develop::settings::{unsupported_settings, DevelopSettings};
+use pe_develop::settings::DevelopSettings;
 use pe_export::{export_image, export_size, ExportSettings, PhotoMetadata};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::engine::{decode, PhotoKind};
+use crate::engine::{decode, supported_settings, PhotoKind};
 
 /// The settings of one export, as the page's JSON: `DevelopSettings`, `ExportSettings` and the
 /// photo's catalogue `PhotoMetadata` (for EXIF and XMP).
@@ -27,12 +26,13 @@ pub struct ExportRequest {
 
 impl ExportRequest {
     /// Reads the page's settings. Fails with the settings this export cannot do yet, or cannot
-    /// read: develop settings as dotted paths (`unsupported_settings`), `export.watermark`, or a
+    /// read: develop settings as dotted paths (`supported_settings`), `export.watermark`, or a
     /// parse error.
     pub fn parse(develop: Value, export: Value, metadata: Value) -> Result<Self, Vec<String>> {
-        // AI selections are computed in the page; their planes do not reach the app yet.
-        let mut unsupported = unsupported_settings(&develop, &AiPlanes::default());
-        let develop = read::<DevelopSettings>("develop", develop, &mut unsupported);
+        let (develop, mut unsupported) = match supported_settings(develop) {
+            Ok(develop) => (Some(develop), Vec::new()),
+            Err(unsupported) => (None, unsupported),
+        };
         let export = read::<ExportSettings>("export", export, &mut unsupported);
         let metadata = read::<PhotoMetadata>("metadata", metadata, &mut unsupported);
         // pe-export refuses a watermark rather than leaving it out (a text renderer is missing).

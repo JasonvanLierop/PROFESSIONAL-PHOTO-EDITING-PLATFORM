@@ -11,6 +11,7 @@ import { buildRenderParams, type RenderParams } from "@/modules/develop";
 import { createPreviewRenderer, previewRendererKind, type PreviewRenderer } from "@/modules/develop";
 import { beforeSettings } from "@/modules/develop";
 import { deepEqual } from "@/lib/deepEqual";
+import { nativeEngine, type RgbaFrame } from "@/lib/nativeEngine";
 import { useDevelop } from "@/state/developStore";
 import { previewsAreStale, schedulePreviewSave } from "@/state/thumbnails";
 import { useMaskEdit } from "@/state/maskEditStore";
@@ -22,6 +23,7 @@ import { MaskOverlay } from "./MaskOverlay";
 import { PickOverlay } from "./PickOverlay";
 import { RetouchOverlay } from "./RetouchOverlay";
 import { SplitDivider } from "./SplitDivider";
+import { NativePreview, previewDownscale, rendersNatively, sampleRgb, type Pixels } from "./nativePreview";
 import { useRetouchEdit } from "@/state/retouchEditStore";
 import { useCropEdit } from "@/state/cropEditStore";
 import { addPointColor, usePointColorEdit } from "@/state/pointColorEditStore";
@@ -34,13 +36,15 @@ const MIN_ZOOM = 0.05;
 const MAX_ZOOM = 8;
 
 /**
- * Develop viewport: renders the open photo with the current settings (WebGL, or CPU fallback),
- * supports zoom (wheel, pinch, double-click), pan (drag), before/after and a before/after split
- * view (the before render is copied into a 2D canvas laid over the GPU canvas and clipped at
- * the divider; it is only rendered again when the before state itself changes).
+ * Develop viewport: renders the open photo with the current settings (WebGL, or CPU fallback;
+ * in the app the Rust engine renders RAW photos, see nativePreview.ts), supports zoom (wheel,
+ * pinch, double-click), pan (drag), before/after and a before/after split view (the before
+ * render is copied into a 2D canvas laid over the GPU canvas and clipped at the divider; it is
+ * only rendered again when the before state itself changes).
  * Zoom is expressed relative to the rendered preview image.
  */
 const noSubscribe = () => () => {};
+const hasNativeEngine = () => nativeEngine() !== null;
 
 /**
  * `onSwipe` is called for a quick horizontal one-finger swipe while the photo is shown at fit
@@ -49,10 +53,18 @@ const noSubscribe = () => () => {};
 export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } = {}) {
   const container = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  /** Frames from the native engine are drawn here; the browser's renderer owns the other canvas. */
+  const nativeCanvasRef = useRef<HTMLCanvasElement>(null);
   const beforeCanvasRef = useRef<HTMLCanvasElement>(null);
   /** What the before canvas holds, so it is only rendered again when that changes. */
   const beforeKey = useRef<{ image: unknown; settings: string } | null>(null);
   const renderer = useRef<PreviewRenderer | null>(null);
+  /** Renders frames through the native engine (app only). */
+  const native = useRef<NativePreview | null>(null);
+  /** The native engine's frame on screen; null while the browser's is shown. */
+  const nativeShown = useRef<RgbaFrame | null>(null);
+  /** Which renderer drew the frame on screen. */
+  const [shownBy, setShownBy] = useState<"native" | "browser">("browser");
   /** Computes remove-spot fills in the background; each finished fill renders again. */
   const fills = useRef<FillPrefetcher | null>(null);
   const [fillsDone, setFillsDone] = useState(0);
@@ -65,6 +77,8 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
   /** The image currently uploaded to the renderer. */
   const uploaded = useRef<unknown>(null);
   const rendererKind = useSyncExternalStore(noSubscribe, previewRendererKind, () => null);
+  /** Inside the installable app, where the native engine can render the preview. */
+  const inApp = useSyncExternalStore(noSubscribe, hasNativeEngine, () => false);
   const [error, setError] = useState<string | null>(null);
   const [outSize, setOutSize] = useState<[number, number]>([0, 0]);
   const [zoom, setZoom] = useState<number | "fit">("fit");
@@ -93,6 +107,8 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
   const setSplitView = useView((s) => s.setSplitView);
   const splitPosition = useView((s) => s.splitPosition);
   const setSplitPosition = useView((s) => s.setSplitPosition);
+  const nativeEnabled = useView((s) => s.nativePreview);
+  const setNativePreview = useView((s) => s.setNativePreview);
   /** The crop tool shows the edit uncropped with the crop box on top (not the before state or a preview). */
   const cropping = useCropEdit((s) => s.active) && !showBefore && !preview;
   /** The split view is set aside while a preset preview is shown or the crop tool is on. */
@@ -119,6 +135,9 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
     if (!canvas) return;
     const r = createPreviewRenderer(canvas);
     renderer.current = r;
+    const engine = nativeEngine();
+    const nativePreview = engine ? new NativePreview(engine) : null;
+    native.current = nativePreview;
     const prefetcher = new FillPrefetcher(() => setFillsDone((n) => n + 1));
     fills.current = prefetcher;
     const onLost = (e: Event) => {
@@ -129,6 +148,9 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
     return () => {
       canvas.removeEventListener("webglcontextlost", onLost);
       r.dispose();
+      nativePreview?.cancel();
+      native.current = null;
+      nativeShown.current = null;
       prefetcher.dispose();
       fills.current = null;
       renderer.current = null;
@@ -160,15 +182,34 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
    * the overlay: the histogram, thumbnails and the colour picker must see the photo itself.
    */
   const shownFrame = useRef<{ params: RenderParams; clean: (() => RenderParams) | null } | null>(null);
-  /** Pixels of the frame on screen without the mask overlay (re-renders twice when one is shown). */
-  const readCleanPixels = useCallback((r: PreviewRenderer) => {
+  /**
+   * Pixels of the frame on screen without the mask overlay (the browser renders twice when one
+   * is shown; native frames never have one). A native frame may be downscaled (see sampleRgb).
+   */
+  const cleanPixels = useCallback((): Pixels | null => {
+    if (nativeShown.current) return nativeShown.current;
+    const r = renderer.current;
     const f = shownFrame.current;
-    if (!f?.clean) return r.readPixels();
+    if (!r || !f?.clean) return r?.readPixels() ?? null;
     r.render(f.clean());
     const pixels = r.readPixels();
     r.render(f.params);
     return pixels;
   }, []);
+
+  const fitScale = outSize[0] && box[0] ? Math.min(box[0] / outSize[0], box[1] / outSize[1]) * 0.96 : 1;
+  const scale = zoom === "fit" ? fitScale : zoom;
+  const width = outSize[0] * scale;
+  const height = outSize[1] * scale;
+  const left = (box[0] - width) / 2 + (zoom === "fit" ? 0 : pan[0]);
+  const top = (box[1] - height) / 2 + (zoom === "fit" ? 0 : pan[1]);
+  /** Preview pixels per pixel of the photo itself (the preview is decoded at most 2560 px). */
+  const previewPerPhoto = source ? Math.max(source.image.width, source.image.height) / Math.max(source.fullWidth, source.fullHeight) : 1;
+  /** Zoom as shown: 100 % is one pixel of the photo per CSS pixel. */
+  const photoScale = scale * previewPerPhoto;
+  const dpr = typeof window === "undefined" ? 1 : window.devicePixelRatio || 1;
+  /** How much smaller than the frame the native engine may render it: no more pixels than shown. */
+  const nativeDownscale = inApp && nativeEnabled && source?.native ? previewDownscale(outSize, [width * dpr, height * dpr]) : 1;
 
   // Render whenever settings or before/after change, at most once per animation frame.
   const histogramTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -181,6 +222,10 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
     if (!r || !source || !settings) return;
     const frame = requestAnimationFrame(() => {
       if (uploaded.current !== source.image) {
+        // Another photo: frames the native engine still renders are of the previous one.
+        native.current?.cancel();
+        nativeShown.current = null;
+        if (nativeCanvasRef.current) nativeCanvasRef.current.width = 0;
         try {
           r.setSource(source.image);
           uploaded.current = source.image;
@@ -232,45 +277,92 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
         const editing = shown === settings;
         // The crop tool needs the whole photo, unrotated: the box is drawn rotated on top of it.
         const framed = cropping ? { ...shown, crop: { ...shown.crop, left: 0, top: 0, right: 1, bottom: 1, angle: 0 } } : shown;
-        const filled = withFills(buildRenderParams(framed, editing && overlayMaskId && !cropping ? { ...ctx, overlayMaskId } : ctx));
-        const params = filled.params;
-        r.render(params);
-        setFillsPending(!filled.complete);
+        const params = buildRenderParams(framed, editing && overlayMaskId && !cropping ? { ...ctx, overlayMaskId } : ctx);
         requestAi(params.aiPending);
-        // A frame without an AI mask that is still being computed is not complete either.
-        const complete = filled.complete && params.aiPending.length === 0;
-        shownFrame.current = {
-          params,
-          clean: params.masks.some((m) => m.overlay) ? () => withFills(buildRenderParams(framed, ctx)).params : null,
+        const overlay = params.masks.some((m) => m.overlay);
+        const clean = overlay ? () => withFills(buildRenderParams(framed, ctx)).params : null;
+
+        /** Once a frame of `shownParams` is on screen: overlays, thumbnail capture, histogram. */
+        const onShown = (shownParams: RenderParams, complete: boolean, capturePixels: () => Pixels | null | Promise<Pixels | null>) => {
+          setOutSize([shownParams.outWidth, shownParams.outHeight]);
+          setFrame(editing ? { params: shownParams, srcSize: [r.sourceSize[0], r.sourceSize[1]] } : null);
+          const state = useDevelop.getState();
+          // A frame still missing remove fills is not captured: the next one, with them, is.
+          // An uncropped frame (crop tool) is not what the thumbnail shows: the next cropped one is captured.
+          if (
+            complete &&
+            !cropping &&
+            pendingCapture.current &&
+            pendingCapture.current === state.photo?.id &&
+            state.source?.image === uploaded.current &&
+            state.doc &&
+            shown === settings &&
+            deepEqual(settings, state.doc.settings)
+          ) {
+            const { id } = state.photo;
+            const version = state.doc.updatedAt;
+            pendingCapture.current = null;
+            void Promise.resolve(capturePixels())
+              .then((pixels) => pixels && schedulePreviewSave(id, pixels, version))
+              .catch((e: unknown) => console.error("Capturing the preview failed:", e));
+          }
+          if (histogramTimer.current) clearTimeout(histogramTimer.current);
+          histogramTimer.current = setTimeout(() => {
+            const pixels = cleanPixels();
+            if (pixels) setHistogram(computeHistogram(pixels.data, Math.max(1, Math.floor((pixels.width * pixels.height) / 250_000))));
+          }, HISTOGRAM_DELAY_MS);
         };
-        setOutSize([params.outWidth, params.outHeight]);
-        setFrame(editing ? { params, srcSize: [r.sourceSize[0], r.sourceSize[1]] } : null);
-        const state = useDevelop.getState();
-        // A frame still missing remove fills is not captured: the next one, with them, is.
-        // An uncropped frame (crop tool) is not what the thumbnail shows: the next cropped one is captured.
-        if (
-          complete &&
-          !cropping &&
-          pendingCapture.current &&
-          pendingCapture.current === state.photo?.id &&
-          state.source?.image === uploaded.current &&
-          state.doc &&
-          shown === settings &&
-          deepEqual(settings, state.doc.settings)
-        ) {
-          const pixels = readCleanPixels(r);
-          if (pixels) schedulePreviewSave(state.photo.id, pixels, state.doc.updatedAt);
-          pendingCapture.current = null;
+
+        const renderInBrowser = () => {
+          try {
+            const filled = withFills(params);
+            r.render(filled.params);
+            nativeShown.current = null;
+            setShownBy("browser");
+            setFillsPending(!filled.complete);
+            shownFrame.current = { params: filled.params, clean };
+            // A frame without an AI mask that is still being computed is not complete either.
+            onShown(filled.params, filled.complete && params.aiPending.length === 0, cleanPixels);
+          } catch (e) {
+            setError((e as Error).message);
+          }
+        };
+
+        const photo = source.native;
+        if (native.current && rendersNatively(nativeEngine(), nativeEnabled, photo, overlay)) {
+          // The browser's renderer may work on a smaller copy than the engine (the CPU renderer).
+          const downscale = Math.max(1, Math.floor((nativeDownscale * photo.previewWidth) / r.sourceSize[0]));
+          native.current.request({
+            photo,
+            settings: framed,
+            downscale,
+            show: (f) => {
+              const canvas = nativeCanvasRef.current;
+              if (!canvas) return;
+              if (canvas.width !== f.width || canvas.height !== f.height) [canvas.width, canvas.height] = [f.width, f.height];
+              canvas.getContext("2d")?.putImageData(new ImageData(f.data, f.width, f.height), 0, 0);
+              nativeShown.current = f;
+              setShownBy("native");
+              setFillsPending(false);
+              shownFrame.current = { params, clean: null };
+              // The catalog's previews need the frame at full size.
+              const fullSize = async () => {
+                if (downscale === 1) return f;
+                const answer = await nativeEngine()!.render(photo, framed, 1);
+                return "frame" in answer ? answer.frame : null;
+              };
+              onShown(params, true, fullSize);
+            },
+            fallBack: renderInBrowser,
+          });
+        } else {
+          native.current?.cancel();
+          renderInBrowser();
         }
       } catch (e) {
         setError((e as Error).message);
         return;
       }
-      if (histogramTimer.current) clearTimeout(histogramTimer.current);
-      histogramTimer.current = setTimeout(() => {
-        const pixels = readCleanPixels(r);
-        if (pixels) setHistogram(computeHistogram(pixels.data, Math.max(1, Math.floor((pixels.width * pixels.height) / 250_000))));
-      }, HISTOGRAM_DELAY_MS);
     });
     return () => cancelAnimationFrame(frame);
 
@@ -295,7 +387,7 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
       beforeKey.current = key;
       setBeforeReady(true);
     }
-  }, [source, settings, preview, showBefore, splitShown, cropping, framingCommitted, setHistogram, captureRequest, overlayMaskId, readCleanPixels, fillsDone, aiDone]);
+  }, [source, settings, preview, showBefore, splitShown, cropping, framingCommitted, setHistogram, captureRequest, overlayMaskId, cleanPixels, fillsDone, aiDone, nativeEnabled, nativeDownscale]);
 
   // After a committed edit, the next frame that shows exactly the committed settings of this
   // photo is captured for its catalog thumbnail and preview. Opening a photo is not an edit, but
@@ -321,17 +413,6 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
       })
       .catch(() => undefined);
   }, [docVersion, photoId]);
-
-  const fitScale = outSize[0] && box[0] ? Math.min(box[0] / outSize[0], box[1] / outSize[1]) * 0.96 : 1;
-  const scale = zoom === "fit" ? fitScale : zoom;
-  const width = outSize[0] * scale;
-  const height = outSize[1] * scale;
-  const left = (box[0] - width) / 2 + (zoom === "fit" ? 0 : pan[0]);
-  const top = (box[1] - height) / 2 + (zoom === "fit" ? 0 : pan[1]);
-  /** Preview pixels per pixel of the photo itself (the preview is decoded at most 2560 px). */
-  const previewPerPhoto = source ? Math.max(source.image.width, source.image.height) / Math.max(source.fullWidth, source.fullHeight) : 1;
-  /** Zoom as shown: 100 % is one pixel of the photo per CSS pixel. */
-  const photoScale = scale * previewPerPhoto;
 
   /**
    * The view as last placed. Zoom events (wheel, trackpad, pinch) can arrive faster than the view
@@ -436,6 +517,7 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
   }, []);
 
   const message = error ?? (status === "error" ? loadError : null);
+  const canvasStyle = { width, height, transform: `translate(${left}px, ${top}px)`, imageRendering: scale >= 2 ? "pixelated" : "auto" } as const;
   return (
     <div className="relative flex h-full flex-col">
       <div
@@ -455,17 +537,19 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
           }
         }}
         data-testid="viewport"
+        data-preview-engine={shownBy}
       >
         <canvas
           ref={canvasRef}
           data-testid="develop-canvas"
-          className={`absolute left-0 top-0 origin-top-left ${status === "ready" && !message ? "" : "invisible"}`}
-          style={{
-            width,
-            height,
-            transform: `translate(${left}px, ${top}px)`,
-            imageRendering: scale >= 2 ? "pixelated" : "auto",
-          }}
+          className={`absolute left-0 top-0 origin-top-left ${status === "ready" && !message && shownBy === "browser" ? "" : "invisible"}`}
+          style={canvasStyle}
+        />
+        <canvas
+          ref={nativeCanvasRef}
+          data-testid="native-canvas"
+          className={`absolute left-0 top-0 origin-top-left ${status === "ready" && !message && shownBy === "native" ? "" : "invisible"}`}
+          style={canvasStyle}
         />
         <DetailView
           rect={{ left, top, width, height }}
@@ -480,13 +564,7 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
           ref={beforeCanvasRef}
           data-testid="before-canvas"
           className={`pointer-events-none absolute left-0 top-0 origin-top-left ${splitShown && framingCommitted && beforeReady && status === "ready" && !message ? "" : "hidden"}`}
-          style={{
-            width,
-            height,
-            transform: `translate(${left}px, ${top}px)`,
-            imageRendering: scale >= 2 ? "pixelated" : "auto",
-            clipPath: `inset(0 ${(1 - splitPosition) * 100}% 0 0)`,
-          }}
+          style={{ ...canvasStyle, clipPath: `inset(0 ${(1 - splitPosition) * 100}% 0 0)` }}
         />
         {status === "ready" && !message && frame && cropping && <CropOverlay params={frame.params} srcSize={frame.srcSize} rect={{ left, top, width, height }} />}
         {status === "ready" && !message && frame && !cropping && spotTool && (
@@ -498,10 +576,8 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
             srcSize={frame.srcSize}
             rect={{ left, top, width, height }}
             samplePixel={(ox, oy) => {
-              const pixels = renderer.current ? readCleanPixels(renderer.current) : null;
-              if (!pixels || ox < 0 || oy < 0 || ox >= pixels.width || oy >= pixels.height) return null;
-              const i = (oy * pixels.width + ox) * 4;
-              return [pixels.data[i], pixels.data[i + 1], pixels.data[i + 2]];
+              const pixels = cleanPixels();
+              return pixels && sampleRgb(pixels, ox, oy, frame.params.outWidth);
             }}
           />
         )}
@@ -511,11 +587,10 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
             rect={{ left, top, width, height }}
             onCancel={cancelPick}
             onPick={(ox, oy) => {
-              const pixels = renderer.current ? readCleanPixels(renderer.current) : null;
+              const pixels = cleanPixels();
+              const rgb = pixels && sampleRgb(pixels, ox, oy, frame.params.outWidth);
               // Nothing to read (yet): stay in picking mode, so the next click can try again.
-              if (!pixels || ox >= pixels.width || oy >= pixels.height) return;
-              const i = (oy * pixels.width + ox) * 4;
-              void addPointColor([pixels.data[i], pixels.data[i + 1], pixels.data[i + 2]]);
+              if (rgb) void addPointColor(rgb);
             }}
           />
         )}
@@ -574,9 +649,21 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
           {zoom === "fit" ? "Fit" : `${Math.round(photoScale * 100)} %`}
         </span>
         <span className="ml-auto text-faint" title="Rendering engine">
-          {rendererKind === "cpu" ? "CPU rendering (no WebGL2 float support)" : rendererKind === "webgl" ? "GPU" : ""}
+          {shownBy === "native" ? "Rust engine" : rendererKind === "cpu" ? "CPU rendering (no WebGL2 float support)" : rendererKind === "webgl" ? "GPU" : ""}
           {outSize[0] > 0 && ` · ${outSize[0]}×${outSize[1]} preview`}
         </span>
+        {inApp && (
+          <button
+            type="button"
+            className={`rounded px-1.5 py-0.5 ${nativeEnabled ? "text-accent" : "text-dim"} hover:bg-panel-3`}
+            aria-pressed={nativeEnabled}
+            title="Render RAW photos with the Rust engine, as their exports are (off: in the browser)"
+            onClick={() => setNativePreview(!nativeEnabled)}
+            data-testid="native-preview-toggle"
+          >
+            Rust
+          </button>
+        )}
       </div>
     </div>
   );

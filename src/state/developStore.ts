@@ -23,6 +23,7 @@ import { decodeForDevelop, DEVELOP_PREVIEW_SIZE } from "@/modules/import";
 import { applyPreset } from "@/modules/presets";
 import { mergeEditDocuments } from "@/modules/sync";
 import { createId } from "@/lib/id";
+import type { NativePhoto } from "@/lib/nativeEngine";
 import type { Preset } from "@/modules/presets";
 import { useCatalog } from "./catalogStore";
 import { getDb } from "./db";
@@ -32,6 +33,8 @@ export interface DevelopSource {
   fullWidth: number;
   fullHeight: number;
   isRaw: boolean;
+  /** The same photo kept by the native engine, which can render the preview (app, RAW only). */
+  native?: NativePhoto;
 }
 
 /**
@@ -205,7 +208,7 @@ export const useDevelop = create<DevelopState>((set, get) => {
 
         const original = await loadOriginal(photo);
         if (!original) throw new Error("The original file of this photo is missing from the catalog.");
-        const decoded = await decodeForDevelop(original, photo.kind, DEVELOP_PREVIEW_SIZE);
+        const decoded = await decodeForDevelop(original, photo.kind, DEVELOP_PREVIEW_SIZE, { keepForPreview: true });
         if (token !== openToken) return;
         const analysis = analyzeImage(decoded.image);
         if (token !== openToken) return;
@@ -218,6 +221,7 @@ export const useDevelop = create<DevelopState>((set, get) => {
             fullWidth: photo.width || decoded.fullWidth,
             fullHeight: photo.height || decoded.fullHeight,
             isRaw: developsAsRaw(photo),
+            native: decoded.native,
           },
         });
       } catch (error) {

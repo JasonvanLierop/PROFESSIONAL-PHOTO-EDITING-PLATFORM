@@ -1,5 +1,5 @@
 import * as UTIF from "utif";
-import { nativeEngine } from "@/lib/nativeEngine";
+import { nativeEngine, type NativePhoto } from "@/lib/nativeEngine";
 import type { FileKind, Photo } from "@/modules/catalog/types";
 import { downscaleImage, srgb8ToWorking } from "@/modules/develop/pipeline/convert";
 import type { FloatImage } from "@/modules/develop/pipeline/image";
@@ -172,20 +172,24 @@ export interface DecodedForDevelop {
   /** Size of the full-resolution develop image. */
   fullWidth: number;
   fullHeight: number;
+  /** The photo as the native engine keeps it for rendering (app only, with `keepForPreview`). */
+  native?: NativePhoto;
 }
 
 /**
  * Decodes an original for editing or export.
  * @param maxSize long-side limit of the returned image (Infinity for full resolution).
+ * @param options.keepForPreview in the app, keep a RAW photo in the native engine for rendering
+ * Develop's preview there (other decodes then leave it in place).
  */
-export async function decodeForDevelop(blob: Blob, kind: FileKind, maxSize = Infinity): Promise<DecodedForDevelop> {
+export async function decodeForDevelop(blob: Blob, kind: FileKind, maxSize = Infinity, { keepForPreview = false } = {}): Promise<DecodedForDevelop> {
   if (kind === "raw") {
     const bytes = new Uint8Array(await blob.arrayBuffer());
     // In the installable app the Rust engine decodes (same LibRaw settings, native speed).
     const native = nativeEngine();
     if (native) {
-      const { image, photo } = await native.decode(bytes, { raw: true, maxSize });
-      return { image, fullWidth: photo.width, fullHeight: photo.height };
+      const { image, photo } = await native.decode(bytes, { raw: true, maxSize, keepForPreview });
+      return { image, fullWidth: photo.width, fullHeight: photo.height, native: keepForPreview ? photo : undefined };
     }
     // Half-size RAW decoding is ample for screen previews and roughly four times faster.
     const { image } = await decodeRaw(bytes, { halfSize: maxSize <= 3000 });
