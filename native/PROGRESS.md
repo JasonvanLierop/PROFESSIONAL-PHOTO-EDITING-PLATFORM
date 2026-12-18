@@ -10,7 +10,7 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 |-----------|---------|-------|
 | A | Proof of concept: Rust core (decode + develop CPU/GPU) + Swift shell | done on macOS CI (Intel runner, Metal); a run on the owner's own Mac is still to come |
 | M1 | Usable everywhere: Tauri 2 shell with the existing UI, local-only build, all 4 platforms | all 4 build in free CI (Windows, Android, macOS universal, iPhone unsigned); run on the owner's devices still to come |
-| M2 | Rust engine inside the app: RAW decode, render, export through the Rust core | todo |
+| M2 | Rust engine inside the app: RAW decode, render, export through the Rust core | done on desktop (decode T12, export T27, Develop preview T22); Android still on WebAssembly (T20) |
 | M3 | Full develop pipeline in Rust (all panels, masks, healing) with golden tests | in progress |
 | M4 | Catalogue in SQLite + sidecars, originals stay where they are | todo |
 | M5 | Local AI (masks, object removal, text search) via ONNX | todo |
@@ -36,7 +36,7 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 | T19 | `next build` read the Rust build folders (12.6 GB, killed): Tailwind v4's Turbopack loader registered whole top-level folders; fixed with `source("..")`, plus tsconfig/eslint/vitest excludes (GitHub #13) | M1 | agent | done: 12.6 GB → 1.1 GB (0.8 GB measured in the main checkout) |
 | T20 | Native engine on Android: Tauri cannot pass raw request bodies there; use a Channel/chunked transfer or a custom URI scheme, so Android also decodes with LibRaw 0.23 | M2 | agent | todo |
 | T21 | Robustness: decode limits for untrusted files (image crate `Limits`, LibRaw memory caps), fuzz pe-raw open with cargo-fuzz; native LibRaw no longer has the WASM sandbox | G13 | agent | done: `Limits` (2 GiB files, 268 MP, RAW ≤ 64 px per byte so cut-off files are "damaged" instead of zero-filled), C++ exceptions stopped in the shim, panic-safe FFI lock and IPC; cargo-fuzz targets with ASan-instrumented LibRaw: ~2.4 M runs, 0 crashes. Found 4 bugs + 1 slowdown, all fixed. Upstream notes in libraw-sys/README.md |
-| T22 | Use `render_preview` for Develop in the app once pe-develop covers masks (T23); then Develop runs fully on the Rust GPU engine | M3 | agent | todo |
+| T22 | Develop preview in the app rendered by the Rust engine (`render_preview` with photo id + whole-factor downscale; the page falls back to WebGL for settings Rust cannot do) | M3 | agent | done: fit view 64 ms per slider tick vs 139 ms WebGL (22.9 vs 8.1 fps, llvmpipe); same frame size a tie; frames are display-sized because the IPC transfer, not the render, is the cost. Found the Linux app never used WebGL (probe on OffscreenCanvas only), fixed for preview and export (#25). Open: T34 |
 | T23 | Masks / local adjustments in pe-develop: linear, radial, brush, colour + luminance range, AI selections (planes by target as input), add/subtract/intersect, invert, opacity, all 10 local sliders, overlay | M3 | agent | done: 108 golden cases CPU vs TS diff 0; GPU vs CPU ≤ 1.3e-5; real CR3 with 4 masks ≤ 1 code value; `unsupported_settings` now takes the AI planes. Windows FXC failed on `switch` inside the mask loops (#23): rewritten as if/else, green on DX12 WARP |
 | T27 | Wire pe-export into the Tauri app (export command; keeps full-size pixels in Rust, fixes the slow 127 MB IPC transfer from T12) and add the IJG credit to the licence page | M2 | agent | done: RAW exports in the app go through Rust (full size 15.6 s vs 31.6 s via the browser, no 127 MB IPC); `prepare_export` sends only watermark, AI masks, retouch and background to the browser; Auto WB/CA measured before downscaling; About dialog with IJG/LibRaw credits |
 | W1 | GitHub PR #21 (fork, memory fixes #1–#5) reviewed and tested; waiting for the owner's OK to merge into claude/photo-editing-platform | web | boss | waiting for owner |
@@ -54,6 +54,7 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 | T31 | Tiled renders redo earlier stages per sweep (≈10× the 2048 px cost for 6× the pixels): keep the image entering the first shared plane on the GPU (bands), so later sweeps skip linear + NR; slim pe-export's GPU output to `encoded` only | M2 | agent | todo |
 | T29 | JPEG/WebP parity in pe-export: Rust JPEGs are ~40 % bigger than the browser's (4:4:4 at q ≥ 90) | M2 | agent | done: JPEG like Chromium/Skia (4:2:0 below q100, libjpeg box chroma), within 1 % of its size, same tables; WebP through libwebp 1.6.0 with Skia's settings: bitstream identical to Chromium's (before: 2–5× smaller and visibly worse); q100 = lossless as in browsers; libwebp notice in the About dialog |
 | T30 | iOS build on the Intel runner (simulator arch), then commit `src-tauri/gen/apple` (T16) | M1 | boss | done: app-apple on `macos-15-intel` builds the universal macOS .app + .dmg (run 50397738015, 142 MB) and the unsigned iPhone .ipa (run 50402329810, 35 MB). The simulator app needs an arm64 runner (`tauri ios build` archives with the device SDK) |
+| T34 | Native preview at HiDPI and zoomed in: send only the visible window, a transport without WebKitGTK's 8 KiB chunks (or a native surface), AI mask planes to Rust; measure on a real GPU and on macOS/Windows | M3 | agent | todo |
 
 ## Reflection log
 
@@ -137,6 +138,12 @@ One entry per finished task: what went well, what not, what changes.
   as soon as its branch is merged.
 - **T29 (encoders).** The reported problem (JPEG too big) hid a worse one (WebP far too small
   and visibly worse). Measure quality as well as size, for every format.
+
+- **T22 (Develop preview in Rust).** Measuring through the real UI found a bug nobody had seen:
+  the Linux app had never run WebGL (the probe only tried an OffscreenCanvas), and the export had
+  the same probe (#25). It also showed that the IPC transfer, not the render, is the cost, which
+  made display-sized frames the decisive design. Re-measuring after rebasing on T28 changed the
+  picture (Rust render 2× faster), so measurements must be redone on the final base.
 
 ## Phase A details
 
