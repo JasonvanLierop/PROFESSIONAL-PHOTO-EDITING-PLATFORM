@@ -94,10 +94,16 @@ claiming far more pixels than their bytes can hold: LibRaw fills missing data wi
 256 KB truncated ARW used to develop as a full 26 MP image.
 
 `native/fuzz` fuzzes `open_buffer` → `unpack` → `dcraw_process` → `dcraw_make_mem_image` with
-AddressSanitizer. Findings that are LibRaw bugs are written up below for upstream.
+AddressSanitizer. First runs (2026-12-18, this snapshot, half size): 30 min on the parsers
+(1.08 M inputs, 339 LibRaw functions incl. 33 `parse_*`) and 14 min on the decoders with 4 MiB
+inputs (CRX, lossless JPEG, Nikon, Sony ARW2): no crashes, leaks, timeouts or excessive
+allocations. Findings that are LibRaw bugs are written up below for upstream.
 
-Notes for upstream (code review, not reachable through `pe-raw`'s limits):
+Notes for upstream (code review, not reachable through `pe-raw`):
 
+- C API (`src/libraw_c_api.cpp`): the entry points are not exception-safe. `dcraw_process`
+  catches only `bad_alloc` and `LibRaw_exceptions`, `dcraw_make_mem_image` catches nothing, so
+  any other exception unwinds into the C caller. Our shim catches everything instead.
 - `LibRaw::dcraw_make_mem_image` (`src/postprocessing/mem_image.cpp`): `data_size` is `unsigned`,
   so it is truncated for images of 4 GiB or more; on 32-bit targets `sizeof(...) + ds` is also
   truncated when converted to `malloc`'s `size_t`, after which `copy_mem_image` writes `ds` bytes
