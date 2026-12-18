@@ -62,7 +62,7 @@ fn component_weight(c: MaskComponent, xy: vec2<f32>, uv: vec2<f32>, rgb: vec3<f3
         w = 1.0 - smoothstep(1.0 - c.p1.z, 1.0, length(r));
     } else if (kind == 2u) {
         if (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) {
-            let plane = PlaneInfo(c.head.w, u32(c.p1.x), u32(c.p1.y), 1u);
+            let plane = PlaneInfo(c.head.w, u32(c.p1.x), u32(c.p1.y), 1u, vec2<u32>(0u), vec2<u32>(0u));
             w = plane_sample(plane, uv.x * c.p1.x, uv.y * c.p1.y);
         }
     } else if (kind == 3u) {

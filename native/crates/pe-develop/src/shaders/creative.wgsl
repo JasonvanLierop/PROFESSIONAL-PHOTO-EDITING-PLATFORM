@@ -20,22 +20,22 @@ fn spread_source(lin: vec3<f32>, spread: u32) -> vec3<f32> {
 
 // Light buffer, step 1: the spread part of each pixel (linear light), averaged over blocks of
 // pass_args.mode.x pixels; pass_args.mode.y is the spread. Writes the three planes from
-// pass_args.plane.y on.
+// pass_args.plane.y on (see the downsample passes in filters.wgsl).
 @compute @workgroup_size(16, 16, 1)
 fn light_downsample(@builtin(global_invocation_id) id: vec3<u32>) {
-    let size = pass_args.plane.zw;
-    if (id.x >= size.x || id.y >= size.y) { return; }
-    let b = block_bounds(id.xy);
+    if (id.x >= pass_args.region.z || id.y >= pass_args.region.w) { return; }
+    let block = pass_args.region.xy + id.xy;
+    let b = block_bounds(block);
     var sum = vec3<f32>(0.0);
     for (var y = b.y; y < b.w; y++) {
         for (var x = b.x; x < b.z; x++) {
-            let e = img_in[y * params.dims.x + x].rgb;
+            let e = img_in[image_index(vec2<u32>(x, y))].rgb;
             sum += spread_source(vec3<f32>(decode1(e.r), decode1(e.g), decode1(e.b)), pass_args.mode.y);
         }
     }
     let average = sum / f32((b.z - b.x) * (b.w - b.y));
-    let n = size.x * size.y;
-    let i = pass_args.plane.y + id.y * size.x + id.x;
+    let n = pass_args.plane.z * pass_args.plane.w;
+    let i = plane_index(block);
     plane_out[i] = average.r;
     plane_out[i + n] = average.g;
     plane_out[i + 2u * n] = average.b;
@@ -45,8 +45,10 @@ fn light_downsample(@builtin(global_invocation_id) id: vec3<u32>) {
 fn light_at(d: PlaneInfo, pixel: vec2<u32>) -> vec3<f32> {
     let p = vec2<f32>(pixel);
     let n = d.width * d.height;
-    let g = PlaneInfo(d.offset + n, d.width, d.height, d.factor);
-    let b = PlaneInfo(d.offset + 2u * n, d.width, d.height, d.factor);
+    var g = d;
+    g.offset = d.offset + n;
+    var b = d;
+    b.offset = d.offset + 2u * n;
     return vec3<f32>(plane_at(d, p.x, p.y), plane_at(g, p.x, p.y), plane_at(b, p.x, p.y));
 }
 

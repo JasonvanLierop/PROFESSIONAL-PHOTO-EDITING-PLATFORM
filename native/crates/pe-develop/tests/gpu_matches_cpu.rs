@@ -303,6 +303,58 @@ fn gpu_matches_cpu_with_creative_looks_on_a_larger_image() {
     }
 }
 
+/// A render in tiles gives exactly the result of a render in one piece, whatever the tiles' size
+/// and however the whole-image planes are made. The tiles are far smaller than the blurs, cut the
+/// planes' blocks anywhere and the source into bands, with every whole-image pass on: noise
+/// reduction, dehaze, clarity, texture, sharpening, masks with local clarity, the light buffers
+/// of the creative looks, on a rotated, distorted crop.
+#[test]
+fn gpu_renders_in_tiles_like_in_one_piece() {
+    let Some(mut gpu) = renderer() else { return };
+    let (w, h) = (1200, 800);
+    let image = detailed_image(w, h);
+    let mut ctx = RenderContext::new(true, w, h);
+    let subject: Vec<f32> = (0..300 * 200).map(|i| (((i % 300) as f32 / 300.0) * ((i / 300) as f32 / 200.0) * 3.0).min(1.0)).collect();
+    ctx.ai_planes.insert("subject", Arc::new(MaskPlane::new(300, 200, subject).unwrap()));
+    let mut masks = three_masks(60.0);
+    masks.as_array_mut().unwrap().push(serde_json::json!({ "id": "ai", "components": [{ "type": "ai", "target": "subject" }], "adjust": { "highlights": -50 } }));
+    let mut settings = with_masks(blur_settings(), masks);
+    settings.creative = creative_settings().creative;
+    settings.crop.left = 0.06;
+    settings.crop.right = 0.95;
+    settings.crop.top = 0.05;
+    settings.crop.bottom = 0.92;
+    settings.crop.angle = 3.0;
+    settings.optics.distortion = 20.0;
+    settings.optics.ca_red_cyan = 40.0;
+    let params = build_render_params(&settings, &ctx);
+    assert_inside_the_photo(&params.geometry);
+    let cpu = render_cpu(&image, &params, ColorSpace::Srgb);
+    gpu.set_source(&image).unwrap();
+    let whole = gpu.render(&params, ColorSpace::Srgb, true).unwrap();
+    assert_eq!(whole.tiles, 1);
+
+    // Tile edge and the downsample factor from which planes are shared: 4 is the default (here
+    // the dark channel and glow are shared, the others made per tile), 1 shares every plane,
+    // u32::MAX none.
+    for (name, edge, shared_factor) in [("default", 192, 4), ("every plane shared", 96, 1), ("no plane shared", 300, u32::MAX)] {
+        let mut tiled = renderer().expect("a GPU was found before");
+        tiled.force_tiles(edge, shared_factor);
+        tiled.set_source(&image).unwrap();
+        let out = tiled.render(&params, ColorSpace::Srgb, true).unwrap();
+        let (dw, iw) = common::max_diff(&out.encoded, &whole.encoded);
+        let (dws, _) = common::max_diff(&out.output, &whole.output);
+        let (dc, ic) = common::max_diff(&out.encoded, &cpu.encoded);
+        let (dcs, _) = common::max_diff(&out.output, &cpu.output);
+        println!("{name}: {} tiles of {edge} px, {:.0} ms; vs one piece: encoded {dw:.2e}, sRGB {dws:.2e}; vs CPU: encoded {dc:.2e}, sRGB {dcs:.2e}", out.tiles, out.timings.compute_ms);
+        assert!(out.tiles > 1, "{name}: rendered in one piece");
+        assert!(dw == 0.0 && dws == 0.0, "{name}: encoded value {iw} differs from one piece by {dw} ({} vs {})", out.encoded[iw], whole.encoded[iw]);
+        assert_eq!(out.rgba8, whole.rgba8, "{name}: 8-bit output");
+        assert!(dc <= LARGE_RESAMPLED_TOLERANCE, "{name}: encoded value {ic} differs from the CPU by {dc}");
+        assert!(dcs <= LARGE_RESAMPLED_TOLERANCE, "{name}: sRGB differs from the CPU by {dcs}");
+    }
+}
+
 /// Median GPU time (compute incl. wait, read-back) of a few renders, after one warm-up render.
 fn median_ms(gpu: &mut GpuRenderer, settings: &DevelopSettings, w: u32, h: u32) -> f64 {
     let params = build_render_params(settings, &RenderContext::new(false, w, h));

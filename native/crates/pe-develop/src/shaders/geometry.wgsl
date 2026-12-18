@@ -1,8 +1,12 @@
 // Geometry resampling of the first pass: crop, straighten, perspective and lens corrections.
 // Translation of cpu/geometry.rs and GeometryParams::map_output_to_source in geometry.rs.
 
+// Source pixel (x, y). img_in holds the part params.src_window of the source, which covers every
+// pixel this pass reads; the clamp only keeps a read inside the buffer.
 fn source_texel(x: u32, y: u32) -> vec3<f32> {
-    return img_in[y * params.src_dims.x + x].rgb;
+    let w = params.src_window;
+    let q = clamp(vec2<u32>(x, y), w.xy, w.xy + w.zw - vec2<u32>(1u)) - w.xy;
+    return img_in[q.y * w.z + q.x].rgb;
 }
 
 // Edge-clamped bilinear sample of the source at continuous pixel coordinates (centres at i + 0.5).
