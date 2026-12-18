@@ -50,8 +50,8 @@ impl Session {
         let max_size = max_size.map(|s| s.max(1));
         let half_size = kind == PhotoKind::Raw && max_size.is_some_and(|s| s <= HALF_SIZE_LIMIT);
         let photo = match kind {
-            PhotoKind::Raw => decode_raw(bytes, OpenOptions { half_size }),
-            PhotoKind::Image => decode_image(bytes),
+            PhotoKind::Raw => decode_raw(bytes, OpenOptions { half_size, ..OpenOptions::default() }),
+            PhotoKind::Image => decode_image(bytes, OpenOptions::default()),
         }
         .map_err(|e| e.to_string())?;
         let scale = if half_size { 2 } else { 1 };

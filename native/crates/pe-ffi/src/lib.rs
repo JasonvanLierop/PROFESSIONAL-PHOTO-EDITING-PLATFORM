@@ -3,9 +3,14 @@
 //! An [`Editor`] holds one opened photo: its preview stays on the GPU, and every
 //! [`Editor::render`] call develops it with new slider values and returns RGBA8 pixels (sRGB) to
 //! show. Everything runs locally.
+//!
+//! Panics never cross the FFI boundary: UniFFI's scaffolding catches them and reports an
+//! internal error, and pe-raw already turns decoder panics into [`EditorError::Open`]. The
+//! editor's lock tolerates a panic too (`Editor::renderer`), so one bad call cannot make
+//! every later call fail, which a Swift caller of a non-throwing method would not survive.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pe_develop::params::RenderContext;
 use pe_develop::preview::{PreviewError, PreviewRenderer};
@@ -128,7 +133,7 @@ impl Editor {
             decode_ms: photo.decode_ms,
             renderer: String::new(),
         };
-        let mut renderer = self.renderer.lock().unwrap();
+        let mut renderer = self.renderer();
         renderer.set_source(preview, context);
         renderer.prepare();
         Ok(PhotoSummary { renderer: renderer.renderer_name(), ..summary })
@@ -136,7 +141,7 @@ impl Editor {
 
     /// Develops the preview with these slider values.
     pub fn render(&self, adjustments: Adjustments) -> Result<RenderedFrame, EditorError> {
-        let frame = self.renderer.lock().unwrap().render(&adjustments.to_settings()).map_err(|e| match e {
+        let frame = self.renderer().render(&adjustments.to_settings()).map_err(|e| match e {
             PreviewError::NoSource => EditorError::NoPhoto,
             e => EditorError::Render { message: e.to_string() },
         })?;
@@ -152,7 +157,15 @@ impl Editor {
 
     /// Why the GPU is not used, if it is not.
     pub fn gpu_problem(&self) -> Option<String> {
-        self.renderer.lock().unwrap().gpu_problem().map(str::to_string)
+        self.renderer().gpu_problem().map(str::to_string)
+    }
+}
+
+impl Editor {
+    /// The renderer, also after a panic while it was locked: the next `open` replaces its
+    /// state anyway.
+    fn renderer(&self) -> MutexGuard<'_, PreviewRenderer> {
+        self.renderer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -160,4 +173,32 @@ impl Editor {
 #[uniffi::export]
 pub fn libraw_version() -> String {
     pe_raw::libraw_version()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+    fn a_panic_while_rendering_does_not_disable_the_editor() {
+        let editor = Editor::new();
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _renderer = editor.renderer.lock().unwrap();
+            panic!("renderer bug");
+        }));
+        assert!(editor.renderer.is_poisoned());
+        assert!(matches!(editor.render(Adjustments::default()), Err(EditorError::NoPhoto)));
+        let _ = editor.gpu_problem();
+    }
+
+    #[test]
+    fn hostile_files_are_open_errors() {
+        let path = std::env::temp_dir().join(format!("pe-ffi-hostile-{}.dng", std::process::id()));
+        // A TIFF header pointing at an IFD far beyond the end of the file.
+        std::fs::write(&path, b"II*\0\xff\xff\xff\x7f").unwrap();
+        let result = Editor::new().open(path.to_string_lossy().into_owned(), 512);
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(result, Err(EditorError::Open { .. })), "{result:?}");
+    }
 }

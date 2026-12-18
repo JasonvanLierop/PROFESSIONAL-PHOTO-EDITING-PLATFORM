@@ -32,6 +32,7 @@
 | jpeg-encoder 0.7 | (MIT or Apache-2.0) and IJG for the parts derived from libjpeg (its `LICENSE-IJG`): the app's licence page must say "this software is based in part on the work of the Independent JPEG Group" | Export: JPEG encoding |
 | moxcms 0.9 | BSD-3-Clause or Apache-2.0 | Export: ICC profiles (sRGB, Display P3, Adobe RGB compatible) |
 | kamadak-exif 0.6 (with mutate_once 0.1) | BSD-2-Clause | Tests only: reading back exported EXIF |
+| libfuzzer-sys 0.4 (with arbitrary 1.5) | libfuzzer-sys: (MIT or Apache-2.0) and NCSA for the bundled libFuzzer (LLVM); arbitrary: MIT or Apache-2.0 | Fuzzing only (`native/fuzz`, its own workspace): never part of a build that ships |
 
 ### Reuse rules (see [REUSE.md](REUSE.md))
 

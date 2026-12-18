@@ -1,9 +1,13 @@
 //! Minimal bindings to the vendored LibRaw (see README.md for the version and licence).
 //!
 //! Only the C API calls that pe-raw uses are declared, by hand. `libraw_data_t` stays opaque:
-//! its layout depends on the platform, so options without a C setter and the photo metadata go
-//! through two tiny helpers in `src/shim.cpp` that use plain C types only. The layouts that do
-//! cross the boundary are asserted at compile time on both sides.
+//! its layout depends on the platform, so options without a C setter, image sizes and the photo
+//! metadata go through tiny helpers in `src/shim.cpp` that use plain C types only. The layouts
+//! that do cross the boundary are asserted at compile time on both sides.
+//!
+//! The decoding steps (open, unpack, process, make the image) are only declared as the shim's
+//! `pe_libraw_*` wrappers, which turn C++ exceptions into error codes: an exception must never
+//! unwind into Rust.
 
 #![allow(non_camel_case_types)]
 
@@ -30,6 +34,18 @@ pub struct libraw_processed_image_t {
     pub data: [u8; 1],
 }
 
+/// Sizes of an opened file (`pe_libraw_sizes` in shim.cpp): the sensor buffer and the visible
+/// image, before anything large is allocated.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct pe_libraw_sizes {
+    pub raw_width: c_uint,
+    pub raw_height: c_uint,
+    pub width: c_uint,
+    pub height: c_uint,
+    pub colors: c_uint,
+}
+
 /// Camera data of an opened file (`pe_libraw_photo_info` in shim.cpp); strings are NUL-terminated.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -44,6 +60,7 @@ pub struct pe_libraw_photo_info {
 
 const _: () = {
     use std::mem::{offset_of, size_of};
+    assert!(size_of::<pe_libraw_sizes>() == 20);
     assert!(size_of::<pe_libraw_photo_info>() == 144);
     assert!(size_of::<libraw_processed_image_t>() == 20);
     assert!(offset_of!(libraw_processed_image_t, data_size) == 12);
@@ -59,13 +76,6 @@ pub const HIGHLIGHT_BLEND: c_int = 2;
 
 extern "C" {
     pub fn libraw_init(flags: c_uint) -> *mut libraw_data_t;
-    pub fn libraw_open_buffer(lr: *mut libraw_data_t, buffer: *const c_void, size: usize) -> c_int;
-    pub fn libraw_unpack(lr: *mut libraw_data_t) -> c_int;
-    pub fn libraw_dcraw_process(lr: *mut libraw_data_t) -> c_int;
-    pub fn libraw_dcraw_make_mem_image(
-        lr: *mut libraw_data_t,
-        errc: *mut c_int,
-    ) -> *mut libraw_processed_image_t;
     pub fn libraw_dcraw_clear_mem(image: *mut libraw_processed_image_t);
     pub fn libraw_close(lr: *mut libraw_data_t);
 
@@ -79,8 +89,17 @@ extern "C" {
     pub fn libraw_set_highlight(lr: *mut libraw_data_t, value: c_int);
     pub fn libraw_set_demosaic(lr: *mut libraw_data_t, value: c_int);
 
-    // src/shim.cpp
+    // src/shim.cpp: the decoding steps, exception-safe (same arguments and results as libraw_*).
+    pub fn pe_libraw_open_buffer(lr: *mut libraw_data_t, buffer: *const c_void, size: usize) -> c_int;
+    pub fn pe_libraw_unpack(lr: *mut libraw_data_t) -> c_int;
+    pub fn pe_libraw_dcraw_process(lr: *mut libraw_data_t) -> c_int;
+    pub fn pe_libraw_dcraw_make_mem_image(lr: *mut libraw_data_t, errc: *mut c_int) -> *mut libraw_processed_image_t;
+
+    // src/shim.cpp: options, sizes and metadata.
     pub fn pe_libraw_set_half_size(lr: *mut libraw_data_t, value: c_int);
     pub fn pe_libraw_set_use_camera_wb(lr: *mut libraw_data_t, value: c_int);
+    pub fn pe_libraw_set_max_raw_memory_mb(lr: *mut libraw_data_t, value: c_uint);
+    pub fn pe_libraw_get_sizes(lr: *const libraw_data_t, out: *mut pe_libraw_sizes);
+    pub fn pe_libraw_get_output_size(lr: *mut libraw_data_t, width: *mut c_uint, height: *mut c_uint);
     pub fn pe_libraw_get_photo_info(lr: *const libraw_data_t, out: *mut pe_libraw_photo_info);
 }

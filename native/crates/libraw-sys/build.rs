@@ -27,10 +27,29 @@ fn main() {
         build.define("LIBRAW_NODLL", None);
         println!("cargo:rustc-link-lib=ws2_32");
     }
+    if std::env::var_os("CARGO_CFG_FUZZING").is_some() {
+        instrument_for_fuzzing(&mut build);
+    }
     build.compile("raw");
 
     println!("cargo:rerun-if-changed={LIBRAW}");
     println!("cargo:rerun-if-changed=src/shim.cpp");
+}
+
+/// Under cargo-fuzz (`--cfg fuzzing`, see native/fuzz): instruments LibRaw like the Rust code,
+/// with libFuzzer's coverage and the same sanitizer, so bugs inside LibRaw are found as well.
+/// The flags need clang (`CXX` may name another clang).
+fn instrument_for_fuzzing(build: &mut cc::Build) {
+    if std::env::var_os("CXX").is_none() {
+        build.compiler("clang++");
+    }
+    build.flag("-fsanitize=fuzzer-no-link").flag("-fno-omit-frame-pointer");
+    // e.g. "address" for `cargo fuzz run --sanitizer address` (the default).
+    if let Ok(sanitizers) = std::env::var("CARGO_CFG_SANITIZE") {
+        for sanitizer in sanitizers.split(',') {
+            build.flag(format!("-fsanitize={sanitizer}"));
+        }
+    }
 }
 
 fn collect_cpp(dir: &Path, out: &mut Vec<PathBuf>) {

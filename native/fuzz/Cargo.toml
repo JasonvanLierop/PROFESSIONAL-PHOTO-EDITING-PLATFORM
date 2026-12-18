@@ -1,0 +1,43 @@
+# Fuzz targets for the decoders of untrusted files (cargo-fuzz, libFuzzer). Needs a nightly
+# toolchain and clang; see fuzz.sh. Not a member of the native workspace, so the normal build
+# stays on the pinned stable toolchain.
+[package]
+name = "pe-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pe-raw = { path = "../crates/pe-raw" }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+# Symbols for readable crash stacks.
+debug = 1
+
+[[bin]]
+name = "decode_raw"
+path = "fuzz_targets/decode_raw.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_image"
+path = "fuzz_targets/decode_image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_raw_large"
+path = "fuzz_targets/decode_raw_large.rs"
+test = false
+doc = false
+bench = false
