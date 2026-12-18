@@ -6,23 +6,30 @@
 //! read-back; each blur pass (noise reduction, dehaze, clarity, texture, mask clarity, the light
 //! buffers of the creative looks, sharpening) adds its own dispatches, in the order of
 //! pipeline.rs. Mask planes (brush strokes, AI selections) are uploaded when they change.
+//!
+//! Images of any size render: a render whose buffers would exceed the GPU's binding limit is done
+//! in tiles (gpu/tiles.rs) with the same result, and a source larger than one buffer is kept in
+//! bands of rows.
 
-use std::sync::{mpsc, Arc};
+mod planes;
+mod tiles;
+
+use std::sync::mpsc;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use crate::color::{conversion_matrix, ColorSpace, Mat3, Vec3};
-use crate::cpu::dehaze::{dark_channel_factor, estimate_atmosphere, stats_proxy, DARK_CHANNEL_SIGMA, NO_ATMOSPHERE, STATS_PROXY_SIZE};
-use crate::cpu::filters::{blur_plan, gaussian_kernel, reduced_size, MAX_KERNEL_RADIUS};
-use crate::creative::{LightSet, LightSpec};
+use crate::cpu::dehaze::{estimate_atmosphere, stats_proxy, NO_ATMOSPHERE, STATS_PROXY_SIZE};
+use crate::cpu::filters::{gaussian_kernel, MAX_KERNEL_RADIUS};
 use crate::masks::settings::{MAX_COMPONENTS, MAX_MASKS};
-use crate::masks::MaskPlane;
 use crate::params::{GradeParams, RenderParams, MAX_POINT_COLORS};
-use crate::pipeline::Stage;
+use crate::pipeline::{Segment, Stage};
 use crate::tone_lut::LUT_SIZE;
 use crate::LinearImage;
+use planes::{PlaneInfo, PlaneLayout, PlanePass, PlaneSlot, Reduce};
+use tiles::{owned_blocks, source_rect, Rect, TilePlan, MIN_TILE_EDGE, ONE_PIECE_PIXELS, SHARED_FACTOR, TILE_EDGE};
 
 /// The shader modules, concatenated (WGSL has no includes; declaration order does not matter).
 const SHADER: &str = concat!(
@@ -58,89 +65,8 @@ mod binding {
 const MAX_STORAGE_BUFFERS: u32 = 5;
 /// Bytes per pixel of an encoded image between passes (vec4<f32>, as the source).
 const IMAGE_BYTES_PER_PIXEL: u64 = 16;
-
-/// `PlaneInfo` in filters.wgsl: where a blurred plane lives in the planes buffer.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-struct PlaneInfo {
-    /// In floats.
-    offset: u32,
-    width: u32,
-    height: u32,
-    /// Downsample factor relative to the image.
-    factor: u32,
-}
-
-impl PlaneInfo {
-    fn len(&self) -> u64 {
-        self.width as u64 * self.height as u64
-    }
-}
-
-/// The planes of one render, packed into one buffer (unused ones stay zero).
-#[derive(Default)]
-struct PlaneLayout {
-    /// Mask planes (brush strokes, AI selections) uploaded from the CPU, each once. They come
-    /// first, so their offsets do not depend on the other settings and an unchanged set of planes
-    /// is not uploaded again.
-    uploaded: Vec<(Arc<MaskPlane>, PlaneInfo)>,
-    dark: PlaneInfo,
-    clarity: PlaneInfo,
-    texture: PlaneInfo,
-    mask_clarity: PlaneInfo,
-    /// Light buffers of the creative looks: three planes (red, green, blue) each.
-    light: LightSet<PlaneInfo>,
-    sharpen: PlaneInfo,
-    /// Total size in floats.
-    len: u64,
-}
-
-impl PlaneLayout {
-    fn new(p: &RenderParams, width: u32, height: u32) -> Self {
-        let mut layout = PlaneLayout::default();
-        for plane in p.masks.iter().flat_map(|m| &m.components).filter_map(|c| c.plane.as_ref()) {
-            if layout.uploaded.iter().all(|(known, _)| known.id() != plane.id()) {
-                let info = PlaneInfo { offset: layout.len as u32, width: plane.width(), height: plane.height(), factor: 1 };
-                layout.len += info.len();
-                layout.uploaded.push((plane.clone(), info));
-            }
-        }
-        // `channels` planes of the same size one after another, described by one PlaneInfo.
-        let mut place = |needed: bool, factor: u32, channels: u64| {
-            if !needed {
-                return PlaneInfo::default();
-            }
-            let (w, h) = reduced_size(width, height, factor);
-            let info = PlaneInfo { offset: layout.len as u32, width: w, height: h, factor };
-            layout.len += info.len() * channels;
-            info
-        };
-        let dark = place(p.dark_channel_needed(), dark_channel_factor(width, height), 1);
-        let clarity = place(p.clarity != 0.0, blur_plan(p.clarity_sigma).0, 1);
-        let texture = place(p.texture != 0.0, blur_plan(p.texture_sigma).0, 1);
-        let mask_clarity = place(p.mask_clarity_needed(), blur_plan(p.clarity_sigma).0, 1);
-        let light = p.creative.light_specs().map(|spec| spec.map_or(PlaneInfo::default(), |s| place(true, blur_plan(s.sigma).0, 3)));
-        let sharpen = place(p.sharpening_active(), blur_plan(p.sharpen_sigma).0, 1);
-        PlaneLayout { dark, clarity, texture, mask_clarity, light, sharpen, ..layout }
-    }
-
-    /// The size (in floats) of the blur passes' work buffers: the largest downsampled plane, or
-    /// the three planes of the largest light buffer.
-    fn largest_blurred(&self) -> u64 {
-        let planes = [self.dark, self.clarity, self.texture, self.mask_clarity, self.sharpen].map(|p| p.len());
-        let light = self.light.as_array().map(|p| p.len() * 3);
-        planes.into_iter().chain(light).max().unwrap_or(0)
-    }
-
-    /// Identity of the uploaded planes and their places.
-    fn upload_key(&self) -> Vec<(u64, u32)> {
-        self.uploaded.iter().map(|(plane, info)| (plane.id(), info.offset)).collect()
-    }
-
-    fn offset_of(&self, plane: &MaskPlane) -> u32 {
-        self.uploaded.iter().find(|(known, _)| known.id() == plane.id()).expect("every mask plane is placed").1.offset
-    }
-}
+/// Bytes per pixel of the float output (encoded working and output RGB).
+const FLOAT_OUTPUT_BYTES_PER_PIXEL: u64 = 24;
 
 /// `PassArgs` in develop.wgsl: the arguments of one dispatch.
 #[repr(C)]
@@ -148,19 +74,21 @@ impl PlaneLayout {
 struct PassArgs {
     mode: [u32; 4],
     plane: [u32; 4],
+    region: [u32; 4],
     kernel: [[f32; 4]; KERNEL_VECTORS],
 }
 
 const KERNEL_VECTORS: usize = (2 * MAX_KERNEL_RADIUS + 1).div_ceil(4);
 
 impl PassArgs {
-    fn new(mode: [u32; 4]) -> Self {
-        PassArgs { mode, plane: [0; 4], kernel: [[0.0; 4]; KERNEL_VECTORS] }
+    /// A develop or noise reduction pass computing the image pixels `region`.
+    fn pixels(mode: [u32; 4], region: Rect) -> Self {
+        PassArgs { mode, region: region.to_array(), ..Zeroable::zeroed() }
     }
 
     /// A pass over a plane of `width` × `height`, reading at `input` and writing at `output`.
     fn plane(mode: [u32; 4], input: u64, output: u64, width: u32, height: u32) -> Self {
-        PassArgs { plane: [input as u32, output as u32, width, height], ..Self::new(mode) }
+        PassArgs { mode, plane: [input as u32, output as u32, width, height], ..Zeroable::zeroed() }
     }
 }
 
@@ -221,6 +149,8 @@ struct GpuParams {
     soft_plane: PlaneInfo,
     tilt_near_plane: PlaneInfo,
     tilt_far_plane: PlaneInfo,
+    window: [u32; 4],
+    src_window: [u32; 4],
 }
 
 /// `MaskInfo` in masks.wgsl.
@@ -286,7 +216,8 @@ impl GpuMasks {
 }
 
 impl GpuParams {
-    fn new(p: &RenderParams, to_output: &Mat3, with_floats: bool, atmosphere: Vec3, planes: &PlaneLayout) -> Self {
+    /// The parameters of a render; each window fills in its windows and planes.
+    fn new(p: &RenderParams, to_output: &Mat3, with_floats: bool, atmosphere: Vec3) -> Self {
         let bands = |v: &[f64; 8]| -> [[f32; 4]; 2] { std::array::from_fn(|half| std::array::from_fn(|i| v[half * 4 + i] as f32)) };
         let grade = |g: &GradeParams| [g.tint[0] as f32, g.tint[1] as f32, g.tint[2] as f32, g.lum as f32];
         let geo = &p.geometry;
@@ -333,11 +264,11 @@ impl GpuParams {
             local: [(p.nr_luma * 1.5).min(1.0) as f32, (p.nr_color * 1.5).min(1.0) as f32, p.clarity as f32, p.texture as f32],
             detail: [p.dehaze as f32, p.sharpen_amount as f32, p.sharpen_detail as f32, p.sharpen_masking as f32],
             atmosphere: [atmosphere[0] as f32, atmosphere[1] as f32, atmosphere[2] as f32, 0.0],
-            dark_plane: planes.dark,
-            clarity_plane: planes.clarity,
-            texture_plane: planes.texture,
-            sharpen_plane: planes.sharpen,
-            mask_clarity_plane: planes.mask_clarity,
+            dark_plane: PlaneInfo::default(),
+            clarity_plane: PlaneInfo::default(),
+            texture_plane: PlaneInfo::default(),
+            sharpen_plane: PlaneInfo::default(),
+            mask_clarity_plane: PlaneInfo::default(),
             creative_flags: [cr.is_active() as u32, (cr.tilt_sigma > 0.0) as u32, 0, 0],
             creative_amounts: [cr.glow_amount as f32, cr.halation_amount as f32, cr.soft_amount as f32, cr.leak_amount as f32],
             creative_extra: [cr.flare_amount as f32, cr.duo_amount as f32, cr.glow_threshold as f32, cr.tilt_half as f32],
@@ -346,12 +277,30 @@ impl GpuParams {
             tilt: [cr.tilt_center[0] as f32, cr.tilt_center[1] as f32, cr.tilt_normal[0] as f32, cr.tilt_normal[1] as f32],
             duo_shadow: vec3(cr.duo_shadow, 0.0),
             duo_highlight: vec3(cr.duo_highlight, 0.0),
-            glow_plane: planes.light.glow,
-            halation_plane: planes.light.halation,
-            soft_plane: planes.light.soft,
-            tilt_near_plane: planes.light.tilt_near,
-            tilt_far_plane: planes.light.tilt_far,
+            glow_plane: PlaneInfo::default(),
+            halation_plane: PlaneInfo::default(),
+            soft_plane: PlaneInfo::default(),
+            tilt_near_plane: PlaneInfo::default(),
+            tilt_far_plane: PlaneInfo::default(),
+            window: [0; 4],
+            src_window: [0; 4],
         }
+    }
+
+    fn set_plane(&mut self, slot: PlaneSlot, info: PlaneInfo) {
+        let field = match slot {
+            PlaneSlot::Dark => &mut self.dark_plane,
+            PlaneSlot::Clarity => &mut self.clarity_plane,
+            PlaneSlot::Texture => &mut self.texture_plane,
+            PlaneSlot::MaskClarity => &mut self.mask_clarity_plane,
+            PlaneSlot::Glow => &mut self.glow_plane,
+            PlaneSlot::Halation => &mut self.halation_plane,
+            PlaneSlot::Soft => &mut self.soft_plane,
+            PlaneSlot::TiltNear => &mut self.tilt_near_plane,
+            PlaneSlot::TiltFar => &mut self.tilt_far_plane,
+            PlaneSlot::Sharpen => &mut self.sharpen_plane,
+        };
+        *field = info;
     }
 }
 
@@ -367,7 +316,9 @@ fn rows(m: &Mat3) -> [[f32; 4]; 3] {
 pub enum GpuError {
     NoAdapter(String),
     Device(String),
-    TooLarge { pixels: u64, max_pixels: u64 },
+    /// Even in the smallest tiles, a buffer of this render would exceed the GPU's binding limit
+    /// (`limit`, in bytes).
+    TooLarge { width: u32, height: u32, limit: u64 },
     NoSource,
     Readback(String),
 }
@@ -377,8 +328,8 @@ impl std::fmt::Display for GpuError {
         match self {
             GpuError::NoAdapter(e) => write!(f, "no GPU adapter: {e}"),
             GpuError::Device(e) => write!(f, "GPU device: {e}"),
-            GpuError::TooLarge { pixels, max_pixels } => {
-                write!(f, "image of {pixels} pixels exceeds this GPU's buffer limit ({max_pixels} pixels); render a smaller preview")
+            GpuError::TooLarge { width, height, limit } => {
+                write!(f, "an image of {width} × {height} pixels does not fit this GPU's buffer limit ({} MiB), even in tiles", limit >> 20)
             }
             GpuError::NoSource => write!(f, "no source image uploaded"),
             GpuError::Readback(e) => write!(f, "GPU read-back failed: {e}"),
@@ -400,7 +351,10 @@ pub struct GpuTimings {
 struct Source {
     width: u32,
     height: u32,
-    buffer: wgpu::Buffer,
+    /// The pixels in bands of `rows_per_band` rows, each within the binding limit: one band
+    /// unless the source is larger than one buffer may be.
+    bands: Vec<wgpu::Buffer>,
+    rows_per_band: u32,
     /// Small CPU copy for image statistics (dehaze atmosphere), as in the web app.
     proxy: LinearImage,
 }
@@ -416,15 +370,24 @@ struct Pipelines {
     blur: wgpu::ComputePipeline,
 }
 
-/// Work buffers of the blur passes, kept between renders and grown when a render needs more.
+/// Work buffers, kept between renders and grown when a render needs more.
 #[derive(Default)]
 struct Scratch {
-    /// Encoded images between passes (ping-pong).
+    /// Encoded images between passes (ping-pong), one window each.
     images: [Option<wgpu::Buffer>; 2],
-    /// Planes being downsampled and blurred.
-    tmp_planes: [Option<wgpu::Buffer>; 2],
-    /// The finished planes the stages read (see [`PlaneLayout`]).
+    /// The part of a source in bands that a window reads.
+    source: Option<wgpu::Buffer>,
+    /// One channel of a plane between the horizontal and the vertical blur.
+    tmp_plane: Option<wgpu::Buffer>,
+    /// The planes the stages read (see [`PlaneLayout`]), reduced and blurred in place.
     planes: Option<wgpu::Buffer>,
+}
+
+/// How renders are tiled when a test forces it (see [`GpuRenderer::force_tiles`]).
+#[derive(Clone, Copy)]
+struct Tiling {
+    edge: u32,
+    shared_factor: u32,
 }
 
 pub struct GpuRenderer {
@@ -437,6 +400,7 @@ pub struct GpuRenderer {
     scratch: Scratch,
     /// The mask planes in the planes buffer (see [`PlaneLayout::upload_key`]).
     uploaded_planes: Vec<(u64, u32)>,
+    forced_tiling: Option<Tiling>,
 }
 
 pub struct GpuOutput {
@@ -449,15 +413,24 @@ pub struct GpuOutput {
     /// With `with_floats`: encoded output-space RGB (3 floats per pixel).
     pub output: Vec<f32>,
     pub timings: GpuTimings,
+    /// The number of tiles the render was split into (1: in one piece).
+    pub tiles: usize,
 }
 
-/// The buffers one render binds besides the scratch buffers.
-struct Frame<'a> {
-    params: wgpu::Buffer,
+/// What every window of one render shares.
+struct Job<'a> {
+    p: &'a RenderParams,
+    plan: &'a TilePlan,
+    segments: Vec<Segment>,
+    /// Scratch images the passes cycle through.
+    image_count: usize,
+    /// The render's parameters; each window fills in its windows and planes.
+    params: GpuParams,
     lut: wgpu::Buffer,
-    tmp_planes: [&'a wgpu::Buffer; 2],
-    planes: &'a wgpu::Buffer,
     masks: wgpu::Buffer,
+    /// The results of one tile.
+    out_rgba: wgpu::Buffer,
+    out_f32: wgpu::Buffer,
 }
 
 impl GpuRenderer {
@@ -517,6 +490,7 @@ impl GpuRenderer {
             source: None,
             scratch: Scratch::default(),
             uploaded_planes: Vec::new(),
+            forced_tiling: None,
         })
     }
 
@@ -525,211 +499,306 @@ impl GpuRenderer {
         format!("{} ({:?})", self.adapter_info.name, self.adapter_info.backend)
     }
 
-    /// Largest image (in pixels) this GPU can render in one piece.
-    pub fn max_pixels(&self) -> u64 {
-        self.max_binding / 24 // the float output (6 × f32 per pixel) is the largest buffer
+    /// Tests only: renders in tiles of at most `edge` × `edge` pixels, even an image that fits in
+    /// one piece, and makes the planes downsampled by `shared_factor` or more once for the whole
+    /// image (the others per tile). Sources set afterwards are kept in bands of `edge` rows.
+    #[doc(hidden)]
+    pub fn force_tiles(&mut self, edge: u32, shared_factor: u32) {
+        self.forced_tiling = Some(Tiling { edge: edge.max(MIN_TILE_EDGE), shared_factor: shared_factor.max(1) });
     }
 
-    /// Uploads the linear source image. Kept on the GPU until replaced.
+    /// Uploads the linear source image, in bands of rows when it is larger than one buffer may
+    /// be. Kept on the GPU until replaced.
     pub fn set_source(&mut self, image: &LinearImage) -> Result<(), GpuError> {
-        let pixels = image.width as u64 * image.height as u64;
-        let max_pixels = self.max_binding / IMAGE_BYTES_PER_PIXEL;
-        if pixels > max_pixels {
-            return Err(GpuError::TooLarge { pixels, max_pixels });
+        if image.width == 0 || image.height == 0 {
+            return Err(GpuError::NoSource);
         }
-        let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("source"),
-            contents: bytemuck::cast_slice(&image.data),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let row_bytes = image.width as u64 * IMAGE_BYTES_PER_PIXEL;
+        if row_bytes > self.max_binding {
+            return Err(GpuError::TooLarge { width: image.width, height: image.height, limit: self.max_binding });
+        }
+        let max_rows = self.forced_tiling.map_or(u64::MAX, |t| t.edge as u64);
+        let rows_per_band = (self.max_binding / row_bytes).min(max_rows).min(image.height as u64) as u32;
+        let bands = image
+            .data
+            .chunks(rows_per_band as usize * image.width as usize * 4)
+            .map(|band| {
+                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("source"),
+                    contents: bytemuck::cast_slice(band),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                })
+            })
+            .collect();
         let proxy = stats_proxy(image, STATS_PROXY_SIZE).into_owned();
-        self.source = Some(Source { width: image.width, height: image.height, buffer, proxy });
+        self.source = Some(Source { width: image.width, height: image.height, bands, rows_per_band, proxy });
         Ok(())
     }
 
-    /// Renders the uploaded source. `with_floats` also returns the float results (for tests).
+    /// Renders the uploaded source. `with_floats` also returns the float results. A render too
+    /// large for the GPU's buffers in one piece is done in tiles, with the same result.
     pub fn render(&mut self, p: &RenderParams, output_space: ColorSpace, with_floats: bool) -> Result<GpuOutput, GpuError> {
         let src = self.source.as_ref().ok_or(GpuError::NoSource)?;
         p.assert_source_size(src.width, src.height);
-        let (w, h) = p.output_size();
-        let pixels = w as u64 * h as u64;
-        // The crop is never larger than the source, so only the float output can exceed a limit.
-        if with_floats && pixels > self.max_pixels() {
-            return Err(GpuError::TooLarge { pixels, max_pixels: self.max_pixels() });
-        }
         let start = Instant::now();
-        let segments = p.segments();
-        let layout = PlaneLayout::new(p, w, h);
         let atmosphere = if p.dehaze != 0.0 { estimate_atmosphere(&src.proxy, &p.linear_matrix) } else { NO_ATMOSPHERE };
-        let to_output = conversion_matrix(ColorSpace::Rec2020, output_space);
-        let gp = GpuParams::new(p, &to_output, with_floats, atmosphere, &layout);
+        let plan = self.plan(p, with_floats)?;
+        self.prepare_buffers(p, &plan);
+        let job = self.job(p, &plan, output_space, with_floats, atmosphere);
+        for stage in plan.sweeps() {
+            self.make_shared_planes(&job, stage);
+        }
 
-        // Scratch buffers: one encoded image per pass result that is not the last, at most two
-        // alive at a time.
-        let intermediates = segments.len() - 1 + p.noise_reduction_active() as usize;
-        let image_size = pixels * IMAGE_BYTES_PER_PIXEL;
+        let readback = |label, size| {
+            let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
+            self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+        };
+        let read_rgba = readback("rgba8 read", plan.max_tile * 4);
+        let read_f32 = with_floats.then(|| readback("floats read", plan.max_tile * FLOAT_OUTPUT_BYTES_PER_PIXEL));
+        let mut results = Results::new(plan.width, plan.height, with_floats);
+        let mut readback_ms = 0.0;
+        for &tile in &plan.tiles {
+            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("develop") });
+            self.encode_tile(&mut encoder, &job, tile, None);
+            let reads: Vec<(&wgpu::Buffer, &wgpu::Buffer, u64)> =
+                [(&job.out_rgba, &read_rgba, 4)].into_iter().chain(read_f32.as_ref().map(|rf| (&job.out_f32, rf, FLOAT_OUTPUT_BYTES_PER_PIXEL))).map(|(from, to, bpp)| (from, to, tile.area() * bpp)).collect();
+            for &(from, to, bytes) in &reads {
+                encoder.copy_buffer_to_buffer(from, 0, to, 0, bytes);
+            }
+            self.queue.submit([encoder.finish()]);
+            self.map_for_reading(reads.iter().map(|&(_, to, bytes)| (to, bytes)))?;
+
+            let t = Instant::now();
+            let view = |buffer: &wgpu::Buffer, bytes| buffer.slice(..bytes).get_mapped_range().map_err(|e| GpuError::Readback(e.to_string()));
+            {
+                let rgba = view(&read_rgba, tile.area() * 4)?;
+                let floats = read_f32.as_ref().map(|rf| view(rf, tile.area() * FLOAT_OUTPUT_BYTES_PER_PIXEL)).transpose()?;
+                results.add(tile, &rgba, floats.as_ref().map(|f| bytemuck::cast_slice(f)));
+            }
+            for &(_, to, _) in &reads {
+                to.unmap();
+            }
+            readback_ms += t.elapsed().as_secs_f64() * 1e3;
+        }
+        let compute_ms = start.elapsed().as_secs_f64() * 1e3 - readback_ms;
+        let Results { rgba8, encoded, output, .. } = results;
+        Ok(GpuOutput { width: plan.width, height: plan.height, rgba8, encoded, output, timings: GpuTimings { compute_ms, readback_ms }, tiles: plan.tiles.len() })
+    }
+
+    /// How to split a render of `p`: in one piece when its output has at most
+    /// [`ONE_PIECE_PIXELS`] and its buffers fit the binding limit, else in tiles of
+    /// [`TILE_EDGE`] pixels, made smaller until their buffers fit.
+    fn plan(&self, p: &RenderParams, with_floats: bool) -> Result<TilePlan, GpuError> {
+        let (width, height) = p.output_size();
+        if self.forced_tiling.is_none() && width as u64 * height as u64 <= ONE_PIECE_PIXELS {
+            let plan = TilePlan::one_piece(p);
+            if self.fits(p, &plan, with_floats) {
+                return Ok(plan);
+            }
+        }
+        let Tiling { mut edge, shared_factor } = self.forced_tiling.unwrap_or(Tiling { edge: TILE_EDGE, shared_factor: SHARED_FACTOR });
+        loop {
+            let plan = TilePlan::new(p, edge, shared_factor);
+            if self.fits(p, &plan, with_floats) {
+                return Ok(plan);
+            }
+            if edge <= MIN_TILE_EDGE {
+                return Err(GpuError::TooLarge { width, height, limit: self.max_binding });
+            }
+            edge = (edge * 3 / 4).max(MIN_TILE_EDGE);
+        }
+    }
+
+    /// Whether every buffer a render with `plan` binds fits the binding limit.
+    fn fits(&self, p: &RenderParams, plan: &TilePlan, with_floats: bool) -> bool {
+        let output = if with_floats { FLOAT_OUTPUT_BYTES_PER_PIXEL } else { 4 };
+        let source = if self.banded_source() { plan.max_source(&p.geometry) * IMAGE_BYTES_PER_PIXEL } else { 0 };
+        let buffers = [plan.max_window * IMAGE_BYTES_PER_PIXEL, source, plan.max_tile * output, plan.layout.len * 4, plan.max_plane * 4];
+        buffers.into_iter().all(|bytes| bytes <= self.max_binding)
+    }
+
+    /// Whether the source is in more than one band (then each window copies the part it reads).
+    fn banded_source(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.bands.len() > 1)
+    }
+
+    /// Makes the work buffers large enough for `plan` and uploads the mask planes if they changed.
+    fn prepare_buffers(&mut self, p: &RenderParams, plan: &TilePlan) {
+        let source_bytes = if self.banded_source() { plan.max_source(&p.geometry) * IMAGE_BYTES_PER_PIXEL } else { 0 };
         let d = &self.device;
         let scratch = &mut self.scratch;
-        let image_count = intermediates.min(2);
-        for slot in &mut scratch.images[..image_count] {
-            ensure_buffer(d, slot, "image", image_size);
+        for slot in &mut scratch.images[..image_count(p)] {
+            ensure_buffer(d, slot, "image", plan.max_window * IMAGE_BYTES_PER_PIXEL);
+        }
+        if source_bytes > 0 {
+            ensure_buffer(d, &mut scratch.source, "source window", source_bytes);
         }
         // Even unused, a binding needs a buffer: planes never drop below 16 bytes.
-        let plane_bytes = (layout.largest_blurred() * 4).max(16);
-        for slot in &mut scratch.tmp_planes {
-            ensure_buffer(d, slot, "plane", plane_bytes);
-        }
-        let planes_bytes = (layout.len * 4).max(16);
-        if planes_bytes > self.max_binding {
-            return Err(GpuError::TooLarge { pixels: layout.len, max_pixels: self.max_binding / 4 });
-        }
-        if ensure_buffer(d, &mut scratch.planes, "planes", planes_bytes) {
+        ensure_buffer(d, &mut scratch.tmp_plane, "plane", (plan.max_plane * 4).max(16));
+        if ensure_buffer(d, &mut scratch.planes, "planes", (plan.layout.len * 4).max(16)) {
             self.uploaded_planes.clear();
         }
-        let scratch = &self.scratch;
-        let planes_buffer = scratch.planes.as_ref().expect("allocated above");
-        let upload_key = layout.upload_key();
+        let planes = scratch.planes.as_ref().expect("allocated above");
+        let upload_key = plan.layout.upload_key();
         if upload_key != self.uploaded_planes {
-            for (plane, info) in &layout.uploaded {
-                self.queue.write_buffer(planes_buffer, info.offset as u64 * 4, bytemuck::cast_slice(plane.data()));
+            for (plane, info) in &plan.layout.uploaded {
+                self.queue.write_buffer(planes, info.offset as u64 * 4, bytemuck::cast_slice(plane.data()));
             }
             self.uploaded_planes = upload_key;
         }
-        let masks = GpuMasks::new(p, &layout);
-        let images: Vec<&wgpu::Buffer> = scratch.images[..image_count].iter().map(|b| b.as_ref().expect("allocated above")).collect();
+    }
 
+    fn job<'a>(&self, p: &'a RenderParams, plan: &'a TilePlan, output_space: ColorSpace, with_floats: bool, atmosphere: Vec3) -> Job<'a> {
         debug_assert_eq!(p.tone_lut.len(), LUT_SIZE * 4);
-        let frame = Frame {
-            params: d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("params"),
-                contents: bytemuck::bytes_of(&gp),
-                usage: wgpu::BufferUsages::UNIFORM,
-            }),
-            lut: d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let to_output = conversion_matrix(ColorSpace::Rec2020, output_space);
+        let output = |label, size| {
+            let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+            self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+        };
+        let float_bytes = if with_floats { plan.max_tile * FLOAT_OUTPUT_BYTES_PER_PIXEL } else { 16 };
+        Job {
+            p,
+            plan,
+            segments: p.segments(),
+            image_count: image_count(p),
+            params: GpuParams::new(p, &to_output, with_floats, atmosphere),
+            lut: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tone lut"),
                 contents: bytemuck::cast_slice(&p.tone_lut),
                 usage: wgpu::BufferUsages::STORAGE,
             }),
-            tmp_planes: [scratch.tmp_planes[0].as_ref().expect("allocated above"), scratch.tmp_planes[1].as_ref().expect("allocated above")],
-            planes: planes_buffer,
-            masks: d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("masks"),
-                contents: bytemuck::bytes_of(&*masks),
-                usage: wgpu::BufferUsages::UNIFORM,
-            }),
-        };
-        let rgba_size = pixels * 4;
-        let float_size = if with_floats { pixels * 24 } else { 16 };
-        let storage = |label, size| {
-            d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false })
-        };
-        let readback = |label, size| {
-            d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
-        };
-        let out_rgba = storage("rgba8", rgba_size);
-        let out_f32 = storage("floats", float_size);
-        let read_rgba = readback("rgba8 read", rgba_size);
-        let read_f32 = if with_floats { Some(readback("floats read", float_size)) } else { None };
+            masks: self.uniform("masks", bytemuck::bytes_of(&*GpuMasks::new(p, &plan.layout))),
+            out_rgba: output("rgba8", plan.max_tile * 4),
+            out_f32: output("floats", float_bytes),
+        }
+    }
 
-        let mut encoder = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("develop") });
+    /// Makes the shared planes reduced before `stage`: each tile renders the stages before it and
+    /// reduces the blocks that start in it, then each plane is blurred whole.
+    fn make_shared_planes(&self, job: &Job, stage: Stage) {
+        for &tile in &job.plan.tiles {
+            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shared planes") });
+            self.encode_tile(&mut encoder, job, tile, Some(stage));
+            self.queue.submit([encoder.finish()]);
+        }
+        let plan = job.plan;
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shared planes blur") });
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("develop"), timestamp_writes: None });
-            // The image the next pass reads: the source, then the scratch images in turn.
-            let mut input = &src.buffer;
-            let mut next_image = images.iter().copied().cycle();
-            for (k, segment) in segments.iter().enumerate() {
-                match segment.first {
-                    Stage::Linear => {}
-                    Stage::Tone => {
-                        if p.noise_reduction_active() {
-                            let out = next_image.next().expect("noise reduction has a scratch image");
-                            let b = [(binding::PARAMS, &frame.params), (binding::IMG_IN, input), (binding::IMG_OUT, out)];
-                            self.dispatch(&mut pass, &self.pipelines.noise_reduction, &b, (w, h));
-                            input = out;
-                        }
-                        if p.dark_channel_needed() {
-                            self.reduced_plane(&mut pass, &frame, &self.pipelines.dark_downsample, input, layout.dark, DARK_CHANNEL_SIGMA);
-                        }
-                    }
-                    Stage::Color => {
-                        if p.clarity != 0.0 {
-                            self.reduced_plane(&mut pass, &frame, &self.pipelines.luma_downsample, input, layout.clarity, blur_plan(p.clarity_sigma).1);
-                        }
-                        if p.texture != 0.0 {
-                            self.reduced_plane(&mut pass, &frame, &self.pipelines.luma_downsample, input, layout.texture, blur_plan(p.texture_sigma).1);
-                        }
-                    }
-                    Stage::Masks => {
-                        self.reduced_plane(&mut pass, &frame, &self.pipelines.luma_downsample, input, layout.mask_clarity, blur_plan(p.clarity_sigma).1);
-                    }
-                    Stage::Creative => {
-                        let specs = p.creative.light_specs();
-                        for (spec, &info) in specs.as_array().into_iter().zip(layout.light.as_array()) {
-                            if let Some(spec) = spec {
-                                self.light_buffer(&mut pass, &frame, input, info, *spec);
-                            }
-                        }
-                    }
-                    Stage::Final => {
-                        self.reduced_plane(&mut pass, &frame, &self.pipelines.luma_downsample, input, layout.sharpen, blur_plan(p.sharpen_sigma).1);
-                    }
-                }
-                let args = self.args_buffer(PassArgs::new([segment.first as u32, segment.last as u32, 0, 0]));
-                let common = [(binding::PARAMS, &frame.params), (binding::PASS_ARGS, &args), (binding::IMG_IN, input), (binding::LUT, &frame.lut), (binding::PLANES, frame.planes), (binding::MASKS, &frame.masks)];
-                if k + 1 == segments.len() {
-                    let b = [&common[..], &[(binding::OUT_RGBA8, &out_rgba), (binding::OUT_F32, &out_f32)]].concat();
-                    self.dispatch(&mut pass, &self.pipelines.develop_to_output, &b, (w, h));
-                } else {
-                    let out = next_image.next().expect("a pass before the last has a scratch image");
-                    let b = [&common[..], &[(binding::IMG_OUT, out)]].concat();
-                    self.dispatch(&mut pass, &self.pipelines.develop_to_image, &b, (w, h));
-                    input = out;
-                }
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("shared planes blur"), timestamp_writes: None });
+            for (pass, &offset) in plan.passes.iter().zip(&plan.layout.offsets).filter(|(pass, _)| pass.shared && pass.stage == stage) {
+                self.blur_plane(&mut cpass, pass, pass.whole(offset, plan.width, plan.height));
             }
         }
-        encoder.copy_buffer_to_buffer(&out_rgba, 0, &read_rgba, 0, rgba_size);
-        if let Some(rf) = &read_f32 {
-            encoder.copy_buffer_to_buffer(&out_f32, 0, rf, 0, float_size);
-        }
         self.queue.submit([encoder.finish()]);
+    }
 
+    /// Encodes one window of a render around `tile`: every segment, writing the tile's results
+    /// (`until` None); or, in a sweep, the segments before `until`, then the tile's blocks of the
+    /// shared planes made there.
+    fn encode_tile(&self, encoder: &mut wgpu::CommandEncoder, job: &Job, tile: Rect, until: Option<Stage>) {
+        let (p, plan) = (job.p, job.plan);
+        let window = plan.window(tile, until);
+        let (source, src_window) = self.source_window(encoder, p, window);
+        let planes: Vec<(&PlanePass, PlaneInfo)> = plan.passes.iter().zip(&plan.layout.offsets).map(|(pass, &offset)| (pass, pass.info(offset, window, plan.width, plan.height))).collect();
+        let mut gp = job.params;
+        gp.window = window.to_array();
+        gp.src_window = src_window.to_array();
+        for &(pass, info) in &planes {
+            gp.set_plane(pass.slot, info);
+        }
+        let params = self.uniform("params", bytemuck::bytes_of(&gp));
+        let scratch = &self.scratch;
+        let planes_buffer = scratch.planes.as_ref().expect("allocated by prepare_buffers");
+        let images: Vec<&wgpu::Buffer> = scratch.images[..job.image_count].iter().map(|b| b.as_ref().expect("allocated by prepare_buffers")).collect();
+
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("develop"), timestamp_writes: None });
+        // The image the next pass reads: the source, then the scratch images in turn.
+        let mut input = source;
+        let mut next_image = images.iter().copied().cycle();
+        for (k, segment) in job.segments.iter().enumerate() {
+            let stage = segment.first;
+            if k > 0 {
+                if stage == Stage::Tone && p.noise_reduction_active() {
+                    let out = next_image.next().expect("noise reduction has a scratch image");
+                    let args = self.uniform("pass args", bytemuck::bytes_of(&PassArgs::pixels([0; 4], window)));
+                    let b = [(binding::PARAMS, &params), (binding::PASS_ARGS, &args), (binding::IMG_IN, input), (binding::IMG_OUT, out)];
+                    self.dispatch(&mut cpass, &self.pipelines.noise_reduction, &b, (window.width, window.height));
+                    input = out;
+                }
+                // A sweep reduces its shared planes; the other windows make the planes that are
+                // not shared, and read the shared ones.
+                let sweep_ends = until == Some(stage);
+                for &(pass, info) in planes.iter().filter(|(pass, _)| pass.stage == stage) {
+                    match (sweep_ends, pass.shared) {
+                        (true, true) => {
+                            let blocks = owned_blocks(tile, pass.factor);
+                            if blocks[2] > 0 && blocks[3] > 0 {
+                                self.downsample(&mut cpass, &params, pass.reduce, input, info, blocks);
+                            }
+                        }
+                        (false, false) => self.window_plane(&mut cpass, &params, pass, info, input),
+                        _ => {}
+                    }
+                }
+                if sweep_ends {
+                    return;
+                }
+            }
+            let mode = [segment.first as u32, segment.last as u32, 0, 0];
+            let common = [(binding::PARAMS, &params), (binding::IMG_IN, input), (binding::LUT, &job.lut), (binding::PLANES, planes_buffer), (binding::MASKS, &job.masks)];
+            if k + 1 == job.segments.len() && until.is_none() {
+                let args = self.uniform("pass args", bytemuck::bytes_of(&PassArgs::pixels(mode, tile)));
+                let b = [&common[..], &[(binding::PASS_ARGS, &args), (binding::OUT_RGBA8, &job.out_rgba), (binding::OUT_F32, &job.out_f32)]].concat();
+                self.dispatch(&mut cpass, &self.pipelines.develop_to_output, &b, (tile.width, tile.height));
+            } else {
+                let out = next_image.next().expect("a pass before the last has a scratch image");
+                let args = self.uniform("pass args", bytemuck::bytes_of(&PassArgs::pixels(mode, window)));
+                let b = [&common[..], &[(binding::PASS_ARGS, &args), (binding::IMG_OUT, out)]].concat();
+                self.dispatch(&mut cpass, &self.pipelines.develop_to_image, &b, (window.width, window.height));
+                input = out;
+            }
+        }
+    }
+
+    /// The buffer the first pass of `window` reads, and the source pixels it holds. A source in
+    /// one band is read where it is; from a source in bands, the rows of the part the window
+    /// reads are copied into the scratch source buffer.
+    fn source_window(&self, encoder: &mut wgpu::CommandEncoder, p: &RenderParams, window: Rect) -> (&wgpu::Buffer, Rect) {
+        let src = self.source.as_ref().expect("render checked the source");
+        if let [band] = src.bands.as_slice() {
+            return (band, Rect { x: 0, y: 0, width: src.width, height: src.height });
+        }
+        let part = source_rect(&p.geometry, window);
+        let buffer = self.scratch.source.as_ref().expect("allocated by prepare_buffers");
+        let row_bytes = part.width as u64 * IMAGE_BYTES_PER_PIXEL;
+        for (i, y) in (part.y..part.bottom()).enumerate() {
+            let (band, row) = (y / src.rows_per_band, y % src.rows_per_band);
+            let offset = (row as u64 * src.width as u64 + part.x as u64) * IMAGE_BYTES_PER_PIXEL;
+            encoder.copy_buffer_to_buffer(&src.bands[band as usize], offset, buffer, i as u64 * row_bytes, row_bytes);
+        }
+        (buffer, part)
+    }
+
+    /// Maps the first bytes of each buffer for reading and waits until they are.
+    fn map_for_reading<'b>(&self, buffers: impl Iterator<Item = (&'b wgpu::Buffer, u64)>) -> Result<(), GpuError> {
         let (tx, rx) = mpsc::channel();
-        let tx2 = tx.clone();
-        read_rgba.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        let mut waits = 1;
-        if let Some(rf) = &read_f32 {
-            rf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                let _ = tx2.send(r);
+        let mut waits = 0;
+        for (buffer, bytes) in buffers {
+            let tx = tx.clone();
+            buffer.slice(..bytes).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
             });
             waits += 1;
         }
-        d.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).map_err(|e| GpuError::Readback(e.to_string()))?;
+        self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).map_err(|e| GpuError::Readback(e.to_string()))?;
         for _ in 0..waits {
             rx.recv().map_err(|e| GpuError::Readback(e.to_string()))?.map_err(|e| GpuError::Readback(e.to_string()))?;
         }
-        let compute_ms = start.elapsed().as_secs_f64() * 1e3;
-
-        let read_start = Instant::now();
-        let rgba8 = read_rgba.slice(..).get_mapped_range().map_err(|e| GpuError::Readback(e.to_string()))?.to_vec();
-        let (mut encoded, mut output) = (Vec::new(), Vec::new());
-        if let Some(rf) = &read_f32 {
-            let view = rf.slice(..).get_mapped_range().map_err(|e| GpuError::Readback(e.to_string()))?;
-            let floats: &[f32] = bytemuck::cast_slice(&view);
-            encoded.reserve(pixels as usize * 3);
-            output.reserve(pixels as usize * 3);
-            for px in floats.chunks_exact(6) {
-                encoded.extend_from_slice(&px[0..3]);
-                output.extend_from_slice(&px[3..6]);
-            }
-        }
-        let readback_ms = read_start.elapsed().as_secs_f64() * 1e3;
-        Ok(GpuOutput { width: w, height: h, rgba8, encoded, output, timings: GpuTimings { compute_ms, readback_ms } })
+        Ok(())
     }
 
-    fn args_buffer(&self, args: PassArgs) -> wgpu::Buffer {
-        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("pass args"), contents: bytemuck::bytes_of(&args), usage: wgpu::BufferUsages::UNIFORM })
+    fn uniform(&self, label: &str, contents: &[u8]) -> wgpu::Buffer {
+        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::UNIFORM })
     }
 
     /// Runs `pipeline` over a `size.0` × `size.1` grid with exactly the bindings its entry point
@@ -742,44 +811,90 @@ impl GpuRenderer {
         pass.dispatch_workgroups(size.0.div_ceil(16), size.1.div_ceil(16), 1);
     }
 
-    /// Downsamples `input` with `downsample` (block luma or dark channel) and blurs the result
-    /// with `sigma` (in plane pixels) into its place in the planes buffer.
-    fn reduced_plane(&self, pass: &mut wgpu::ComputePass<'_>, frame: &Frame, downsample: &wgpu::ComputePipeline, input: &wgpu::Buffer, info: PlaneInfo, sigma: f64) {
-        let args = self.args_buffer(PassArgs::plane([info.factor, 0, 0, 0], 0, 0, info.width, info.height));
-        let b = [(binding::PARAMS, &frame.params), (binding::PASS_ARGS, &args), (binding::IMG_IN, input), (binding::PLANE_OUT, frame.tmp_planes[0])];
-        self.dispatch(pass, downsample, &b, (info.width, info.height));
-        self.blur_plane(pass, frame, 0, info.offset as u64, info, sigma);
+    /// Makes a plane from the window's image: its blocks reduced into the plane's place, then
+    /// blurred there.
+    fn window_plane(&self, cpass: &mut wgpu::ComputePass<'_>, params: &wgpu::Buffer, pass: &PlanePass, info: PlaneInfo, input: &wgpu::Buffer) {
+        let blocks = [info.origin[0], info.origin[1], info.width, info.height];
+        self.downsample(cpass, params, pass.reduce, input, info, blocks);
+        self.blur_plane(cpass, pass, info);
     }
 
-    /// Makes a light buffer of the creative looks from `input`: the spread part of each pixel,
-    /// block-averaged into three planes, each blurred into its place in the planes buffer.
-    fn light_buffer(&self, pass: &mut wgpu::ComputePass<'_>, frame: &Frame, input: &wgpu::Buffer, info: PlaneInfo, spec: LightSpec) {
-        let args = self.args_buffer(PassArgs::plane([info.factor, spec.spread as u32, 0, 0], 0, 0, info.width, info.height));
-        let b = [(binding::PARAMS, &frame.params), (binding::PASS_ARGS, &args), (binding::IMG_IN, input), (binding::PLANE_OUT, frame.tmp_planes[0])];
-        self.dispatch(pass, &self.pipelines.light_downsample, &b, (info.width, info.height));
-        let sigma = blur_plan(spec.sigma).1;
-        for channel in 0..3 {
-            self.blur_plane(pass, frame, channel * info.len(), info.offset as u64 + channel * info.len(), info, sigma);
-        }
+    /// Reduces `blocks` (first block x, y; blocks across, down) of the image in `input` into the
+    /// plane `info` of the planes buffer.
+    fn downsample(&self, cpass: &mut wgpu::ComputePass<'_>, params: &wgpu::Buffer, reduce: Reduce, input: &wgpu::Buffer, info: PlaneInfo, blocks: [u32; 4]) {
+        let (pipeline, spread) = match reduce {
+            Reduce::Luma => (&self.pipelines.luma_downsample, 0),
+            Reduce::DarkChannel => (&self.pipelines.dark_downsample, 0),
+            Reduce::Light(spread) => (&self.pipelines.light_downsample, spread as u32),
+        };
+        let planes = self.scratch.planes.as_ref().expect("allocated by prepare_buffers");
+        let mode = [info.factor, spread, info.origin[0], info.origin[1]];
+        let args = PassArgs { region: blocks, ..PassArgs::plane(mode, 0, info.offset as u64, info.width, info.height) };
+        let args = self.uniform("pass args", bytemuck::bytes_of(&args));
+        let b = [(binding::PARAMS, params), (binding::PASS_ARGS, &args), (binding::IMG_IN, input), (binding::PLANE_OUT, planes)];
+        self.dispatch(cpass, pipeline, &b, (blocks[2], blocks[3]));
     }
 
-    /// Separable Gaussian blur of the plane at `input` (in floats) of the first work buffer into
-    /// the planes buffer at `output`; `info` gives the plane's size.
-    fn blur_plane(&self, pass: &mut wgpu::ComputePass<'_>, frame: &Frame, input: u64, output: u64, info: PlaneInfo, sigma: f64) {
-        let size = (info.width, info.height);
-        let [tmp_a, tmp_b] = frame.tmp_planes;
-        let weights = gaussian_kernel(sigma);
+    /// Separable Gaussian blur, in place, of each channel of the plane `info` of the planes
+    /// buffer, through the work buffer.
+    fn blur_plane(&self, cpass: &mut wgpu::ComputePass<'_>, pass: &PlanePass, info: PlaneInfo) {
+        let tmp = self.scratch.tmp_plane.as_ref().expect("allocated by prepare_buffers");
+        let planes = self.scratch.planes.as_ref().expect("allocated by prepare_buffers");
+        let weights = gaussian_kernel(pass.sigma);
         let mut kernel = [[0.0f32; 4]; KERNEL_VECTORS];
         for (i, &wt) in weights.iter().enumerate() {
             kernel[i / 4][i % 4] = wt;
         }
         let radius = (weights.len() / 2) as u32;
-        let horizontal = self.args_buffer(PassArgs { kernel, ..PassArgs::plane([radius, 0, 0, 0], input, 0, info.width, info.height) });
-        let vertical = self.args_buffer(PassArgs { kernel, ..PassArgs::plane([radius, 1, 0, 0], 0, output, info.width, info.height) });
-        let b = [(binding::PASS_ARGS, &horizontal), (binding::PLANE_IN, tmp_a), (binding::PLANE_OUT, tmp_b)];
-        self.dispatch(pass, &self.pipelines.blur, &b, size);
-        let b = [(binding::PASS_ARGS, &vertical), (binding::PLANE_IN, tmp_b), (binding::PLANE_OUT, frame.planes)];
-        self.dispatch(pass, &self.pipelines.blur, &b, size);
+        for channel in 0..pass.channels() {
+            let at = info.offset as u64 + channel * info.len();
+            let horizontal = PassArgs { kernel, ..PassArgs::plane([radius, 0, 0, 0], at, 0, info.width, info.height) };
+            let vertical = PassArgs { kernel, ..PassArgs::plane([radius, 1, 0, 0], 0, at, info.width, info.height) };
+            let horizontal = self.uniform("pass args", bytemuck::bytes_of(&horizontal));
+            let vertical = self.uniform("pass args", bytemuck::bytes_of(&vertical));
+            let b = [(binding::PASS_ARGS, &horizontal), (binding::PLANE_IN, planes), (binding::PLANE_OUT, tmp)];
+            self.dispatch(cpass, &self.pipelines.blur, &b, (info.width, info.height));
+            let b = [(binding::PASS_ARGS, &vertical), (binding::PLANE_IN, tmp), (binding::PLANE_OUT, planes)];
+            self.dispatch(cpass, &self.pipelines.blur, &b, (info.width, info.height));
+        }
+    }
+}
+
+/// Scratch images a render of `p` cycles through: one per pass result that is not the last, at
+/// most two alive at a time.
+fn image_count(p: &RenderParams) -> usize {
+    (p.segments().len() - 1 + p.noise_reduction_active() as usize).min(2)
+}
+
+/// A render's results, assembled from its tiles.
+struct Results {
+    width: usize,
+    rgba8: Vec<u8>,
+    encoded: Vec<f32>,
+    output: Vec<f32>,
+}
+
+impl Results {
+    fn new(width: u32, height: u32, with_floats: bool) -> Self {
+        let pixels = width as usize * height as usize;
+        let floats = if with_floats { pixels * 3 } else { 0 };
+        Results { width: width as usize, rgba8: vec![0; pixels * 4], encoded: vec![0.0; floats], output: vec![0.0; floats] }
+    }
+
+    /// Copies a tile's results into place: RGBA8, and the floats (6 per pixel: encoded working
+    /// RGB, then output RGB) when the render has them.
+    fn add(&mut self, tile: Rect, rgba8: &[u8], floats: Option<&[f32]>) {
+        let tw = tile.width as usize;
+        for row in 0..tile.height as usize {
+            let start = (tile.y as usize + row) * self.width + tile.x as usize;
+            self.rgba8[start * 4..(start + tw) * 4].copy_from_slice(&rgba8[row * tw * 4..(row + 1) * tw * 4]);
+            let Some(floats) = floats else { continue };
+            for (i, px) in floats[row * tw * 6..(row + 1) * tw * 6].chunks_exact(6).enumerate() {
+                let j = (start + i) * 3;
+                self.encoded[j..j + 3].copy_from_slice(&px[..3]);
+                self.output[j..j + 3].copy_from_slice(&px[3..]);
+            }
+        }
     }
 }
 

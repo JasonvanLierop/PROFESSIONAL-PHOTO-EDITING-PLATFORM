@@ -1,18 +1,20 @@
 // Noise reduction: translation of cpu/noise_reduction.rs (bilateral filter on luma, edge-stopped
-// chroma average), encoded image in, encoded image out.
+// chroma average), encoded image in, encoded image out. Neighbours are clamped to the window,
+// which is the image's edge wherever the window reaches it.
 
 @compute @workgroup_size(16, 16, 1)
 fn noise_reduction(@builtin(global_invocation_id) id: vec3<u32>) {
-    let w = i32(params.dims.x);
-    let h = i32(params.dims.y);
-    if (i32(id.x) >= w || i32(id.y) >= h) { return; }
+    if (id.x >= pass_args.region.z || id.y >= pass_args.region.w) { return; }
+    let pixel = pass_args.region.xy + id.xy;
+    let first = vec2<i32>(params.window.xy);
+    let last = first + vec2<i32>(params.window.zw) - vec2<i32>(1);
     let r = i32(params.nr.w);
     let spatial = 2.0 * pow2(f32(r) * 0.6 + 0.5);
     let color_spatial = 2.0 * pow2(f32(r) * params.nr.z + 0.5);
     let luma_range = 2.0 * params.nr.x * params.nr.x;
     let color_range = 2.0 * params.nr.y * params.nr.y;
 
-    let i = id.y * params.dims.x + id.x;
+    let i = image_index(pixel);
     let c = img_in[i].rgb;
     let yc = luma(c);
     var sum_y = 0.0;
@@ -20,10 +22,10 @@ fn noise_reduction(@builtin(global_invocation_id) id: vec3<u32>) {
     var sum_c = vec3<f32>(0.0);
     var weight_c = 0.0;
     for (var dy = -r; dy <= r; dy++) {
-        let yy = clamp(i32(id.y) + dy, 0, h - 1);
+        let yy = clamp(i32(pixel.y) + dy, first.y, last.y);
         for (var dx = -r; dx <= r; dx++) {
-            let xx = clamp(i32(id.x) + dx, 0, w - 1);
-            let n = img_in[u32(yy * w + xx)].rgb;
+            let xx = clamp(i32(pixel.x) + dx, first.x, last.x);
+            let n = img_in[image_index(vec2<u32>(u32(xx), u32(yy)))].rgb;
             let yn = luma(n);
             let d2 = f32(dx * dx + dy * dy);
             let diff2 = (yn - yc) * (yn - yc);

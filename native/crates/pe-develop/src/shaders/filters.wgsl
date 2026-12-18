@@ -1,13 +1,16 @@
 // Spatial filters: translation of cpu/filters.rs (itself a port of filters.ts). Same block
 // boundaries, kernel radius and edge clamping; the kernel weights come from the CPU code.
 
-// Where a plane lives in `planes`: offset (in floats), size, and the downsample factor
-// relative to the image.
+// Where a plane lives in `planes`: offset (in floats), size, the downsample factor relative to
+// the image, and the first block (of the image's grid of factor × factor blocks) it holds: 0 for a
+// plane of the whole image, the window's first block for a plane made from a window.
 struct PlaneInfo {
     offset: u32,
     width: u32,
     height: u32,
     factor: u32,
+    origin: vec2<u32>,
+    pad: vec2<u32>,
 };
 
 // Bilinear sample at continuous plane coordinates (pixel centres at i + 0.5), edge-clamped.
@@ -30,7 +33,7 @@ fn plane_sample(d: PlaneInfo, px: f32, py: f32) -> f32 {
 // Plane value at the centre of image pixel (x, y); x and y may lie one pixel outside.
 fn plane_at(d: PlaneInfo, x: f32, y: f32) -> f32 {
     let f = f32(d.factor);
-    return plane_sample(d, (x + 0.5) / f, (y + 0.5) / f);
+    return plane_sample(d, (x + 0.5) / f - f32(d.origin.x), (y + 0.5) / f - f32(d.origin.y));
 }
 
 // Central-difference gradient magnitude of a plane at image pixel (x, y).
@@ -40,25 +43,36 @@ fn edge_strength(d: PlaneInfo, x: f32, y: f32) -> f32 {
     return length(vec2<f32>(gx, gy));
 }
 
-// Image pixels of block (bx, by) of size pass_args.mode.x: x0, y0, x1, y1 (exclusive).
+// The downsample passes compute the blocks pass_args.region (xy first block, zw count) of a plane
+// of pass_args.plane.zw blocks whose first block is pass_args.mode.zw, at pass_args.plane.y.
+
+// Image pixels of `block` (blocks of pass_args.mode.x pixels) within the window: x0, y0, x1, y1
+// (exclusive).
 fn block_bounds(block: vec2<u32>) -> vec4<u32> {
     let f = pass_args.mode.x;
-    return vec4<u32>(block * f, min((block + vec2<u32>(1u)) * f, params.dims.xy));
+    let w = params.window;
+    return vec4<u32>(max(block * f, w.xy), min(min((block + vec2<u32>(1u)) * f, params.dims.xy), w.xy + w.zw));
+}
+
+// Index in plane_out of `block`.
+fn plane_index(block: vec2<u32>) -> u32 {
+    let q = block - pass_args.mode.zw;
+    return pass_args.plane.y + q.y * pass_args.plane.z + q.x;
 }
 
 // Average luma of each block of the image.
 @compute @workgroup_size(16, 16, 1)
 fn luma_downsample(@builtin(global_invocation_id) id: vec3<u32>) {
-    let size = pass_args.plane.zw;
-    if (id.x >= size.x || id.y >= size.y) { return; }
-    let b = block_bounds(id.xy);
+    if (id.x >= pass_args.region.z || id.y >= pass_args.region.w) { return; }
+    let block = pass_args.region.xy + id.xy;
+    let b = block_bounds(block);
     var sum = 0.0;
     for (var y = b.y; y < b.w; y++) {
         for (var x = b.x; x < b.z; x++) {
-            sum += luma(img_in[y * params.dims.x + x].rgb);
+            sum += luma(img_in[image_index(vec2<u32>(x, y))].rgb);
         }
     }
-    plane_out[pass_args.plane.y + id.y * size.x + id.x] = sum / f32((b.z - b.x) * (b.w - b.y));
+    plane_out[plane_index(block)] = sum / f32((b.z - b.x) * (b.w - b.y));
 }
 
 // One direction of the separable Gaussian blur, edge-clamped.

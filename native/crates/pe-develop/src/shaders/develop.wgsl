@@ -6,6 +6,13 @@
 // The first pass resamples the source through crop, perspective and lens corrections
 // (geometry.wgsl); the other passes read the image of the pass before, at the output size.
 //
+// Tiled renders (gpu/tiles.rs): the image buffers hold a window of the image (params.window) and
+// the first pass reads only the part of the source that window needs (params.src_window).
+// Positions in the whole image count wherever the maths uses them (geometry, masks, vignette,
+// grain, creative looks), and downsampled planes are cut into blocks counted from the image's
+// corner, so a window computes the same values as the whole image. A whole render is one
+// window.
+//
 // Entry points (one compute pipeline each, see pipeline.rs for the pass order):
 //   develop_to_image / develop_to_output  per-pixel stages pass_args.mode.x ..= pass_args.mode.y (this file;
 //                                         masks stage in masks.wgsl, creative stage in creative.wgsl)
@@ -106,29 +113,37 @@ struct Params {
     soft_plane: PlaneInfo,
     tilt_near_plane: PlaneInfo,
     tilt_far_plane: PlaneInfo,
+    // The image pixels the image buffers hold (img_in after the first pass, img_out): xy first
+    // pixel, zw size.
+    window: vec4<u32>,
+    // The source pixels img_in holds in the first pass: xy first pixel, zw size.
+    src_window: vec4<u32>,
 };
 
 // Per-dispatch arguments, filled by PassArgs in gpu.rs.
 struct PassArgs {
     // develop: x first stage, y last stage (0 linear, 1 tone, 2 colour, 3 masks, 4 creative,
-    // 5 final). Downsample: x block factor (light_downsample: y spread). Blur: x kernel radius,
-    // y 1 for the vertical direction.
+    // 5 final). Downsample: x block factor (light_downsample: y spread), zw the plane's first
+    // block. Blur: x kernel radius, y 1 for the vertical direction.
     mode: vec4<u32>,
     // Plane passes: x input offset, y output offset (in floats), z plane width, w plane height.
     plane: vec4<u32>,
+    // develop, noise_reduction: the image pixels this dispatch computes (xy first pixel, zw size).
+    // Downsample: the blocks it computes (xy first block, zw count).
+    region: vec4<u32>,
     // Blur: normalised Gaussian weights for offsets -radius..=radius, four per vector.
     kernel: array<vec4<f32>, 13>,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<uniform> pass_args: PassArgs;
-// Input image: the linear source (source size) for the first pass, else the encoded result of the
-// pass before (output size).
+// Input image: the linear source (params.src_window) for the first pass, else the encoded result
+// of the pass before (params.window).
 @group(0) @binding(2) var<storage, read> img_in: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> lut: array<f32>;
-// RGBA8 (sRGB-encoded output space), one u32 per pixel, for display.
+// RGBA8 (sRGB-encoded output space), one u32 per pixel of the last pass's region, for display.
 @group(0) @binding(4) var<storage, read_write> out_rgba8: array<u32>;
-// Optional float results (tests): 6 floats per pixel, encoded working RGB then output RGB.
+// Optional float results: 6 floats per pixel, encoded working RGB then output RGB.
 @group(0) @binding(5) var<storage, read_write> out_f32: array<f32>;
 // Encoded result of a pass that is not the last one.
 @group(0) @binding(6) var<storage, read_write> img_out: array<vec4<f32>>;
@@ -169,6 +184,12 @@ fn to_output(e: vec3<f32>) -> vec3<f32> {
     return clamp(vec3<f32>(encode1(o.r), encode1(o.g), encode1(o.b)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// Index in the image buffers of image pixel `pixel`, which lies in params.window.
+fn image_index(pixel: vec2<u32>) -> u32 {
+    let q = pixel - params.window.xy;
+    return q.y * params.window.z + q.x;
+}
+
 // Whether this pass runs `stage`.
 fn runs(stage: u32) -> bool {
     return pass_args.mode.x <= stage && stage <= pass_args.mode.y;
@@ -189,19 +210,21 @@ fn develop_pixel(pixel: vec2<u32>, i: u32) -> vec3<f32> {
 
 @compute @workgroup_size(16, 16, 1)
 fn develop_to_image(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= params.dims.x || id.y >= params.dims.y) { return; }
-    let i = id.y * params.dims.x + id.x;
-    img_out[i] = vec4<f32>(develop_pixel(id.xy, i), 1.0);
+    if (id.x >= pass_args.region.z || id.y >= pass_args.region.w) { return; }
+    let pixel = pass_args.region.xy + id.xy;
+    let i = image_index(pixel);
+    img_out[i] = vec4<f32>(develop_pixel(pixel, i), 1.0);
 }
 
-// The last pass: also converts to the output space.
+// The last pass: also converts to the output space. The output buffers hold the region.
 @compute @workgroup_size(16, 16, 1)
 fn develop_to_output(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= params.dims.x || id.y >= params.dims.y) { return; }
-    let i = id.y * params.dims.x + id.x;
-    let e = develop_pixel(id.xy, i);
+    if (id.x >= pass_args.region.z || id.y >= pass_args.region.w) { return; }
+    let pixel = pass_args.region.xy + id.xy;
+    let e = develop_pixel(pixel, image_index(pixel));
     let o = to_output(e);
     let q = vec3<u32>(round(o * 255.0));
+    let i = id.y * pass_args.region.z + id.x;
     out_rgba8[i] = q.r | (q.g << 8u) | (q.b << 16u) | (255u << 24u);
     if (params.dims.z == 1u) {
         let j = i * 6u;
