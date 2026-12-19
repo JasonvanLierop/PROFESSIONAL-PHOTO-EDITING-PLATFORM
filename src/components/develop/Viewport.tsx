@@ -471,6 +471,7 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
           rect={{ left, top, width, height }}
           box={box}
           previewSize={outSize}
+          zoomedIn={zoom !== "fit"}
           settings={
             !showBefore && !splitShown && !cropping && !preview && status === "ready" && !message && rendererKind === "webgl" ? settings : null
           }

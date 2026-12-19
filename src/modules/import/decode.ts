@@ -1,6 +1,6 @@
 import * as UTIF from "utif";
 import type { FileKind, Photo } from "@/modules/catalog/types";
-import { downscaleImage, srgb8ToWorking } from "@/modules/develop/pipeline/convert";
+import { downscaleImage, resizeImage, srgb8ToWorking } from "@/modules/develop/pipeline/convert";
 import type { FloatImage } from "@/modules/develop/pipeline/image";
 import { isFloatTiff, readHdrTiff } from "@/modules/hdr/hdrTiff";
 import { decodeRaw, readRawPreview } from "@/modules/raw/rawDecoder";
@@ -155,7 +155,8 @@ export async function prepareImport(blob: Blob, kind: FileKind): Promise<Importe
   }
   // No usable embedded preview: develop the RAW at half size with default rendering.
   const { renderDefaultPreview } = await import("./rawPreview");
-  const decoded = await decodeRaw(bytes, { halfSize: true });
+  // The last use of `bytes`: the decoder may take them without a copy.
+  const decoded = await decodeRaw(bytes, { halfSize: true, transfer: true });
   const bitmap = await renderDefaultPreview(decoded.image);
   try {
     const previews = await previewsFromBitmap(bitmap);
@@ -181,13 +182,16 @@ export async function decodeForDevelop(blob: Blob, kind: FileKind, maxSize = Inf
   if (kind === "raw") {
     const bytes = new Uint8Array(await blob.arrayBuffer());
     // Half-size RAW decoding is ample for screen previews and roughly four times faster.
-    const { image } = await decodeRaw(bytes, { halfSize: maxSize <= 3000 });
-    const fullWidth = maxSize <= 3000 ? image.width * 2 : image.width;
-    const fullHeight = maxSize <= 3000 ? image.height * 2 : image.height;
-    return { image: downscaleImage(image, maxSize), fullWidth, fullHeight };
+    const halfSize = maxSize <= 3000;
+    // Downscaled while converting, so no full-size float copy is made, and by the exact factor:
+    // a whole-number factor would shrink a 3000 px half-size decode to 1500 px, which looks soft
+    // on a HiDPI screen. `bytes` is not used again, so the decoder may take it without a copy.
+    const decoded = await decodeRaw(bytes, { halfSize, maxSize, transfer: true });
+    const scale = halfSize ? 2 : 1;
+    return { image: decoded.image, fullWidth: decoded.decodedWidth * scale, fullHeight: decoded.decodedHeight * scale };
   }
   const floatTiff = kind === "tiff" ? await readFloatTiff(blob) : null;
-  if (floatTiff) return { image: downscaleImage(floatTiff.image, maxSize), fullWidth: floatTiff.image.width, fullHeight: floatTiff.image.height };
+  if (floatTiff) return { image: resizeImage(floatTiff.image, maxSize), fullWidth: floatTiff.image.width, fullHeight: floatTiff.image.height };
   const bitmap = await decodeBitmap(blob, kind);
   try {
     const { canvas, ctx } = drawScaled(bitmap, maxSize);

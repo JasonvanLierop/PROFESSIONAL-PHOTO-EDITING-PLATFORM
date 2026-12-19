@@ -41,7 +41,7 @@ test("rates, flags, labels, filters, makes virtual copies and trashes", async ({
   await page.getByLabel("Search photos").fill("");
 
   // Views: compare (C with two selected), loupe (E), list, back to grid (G).
-  await tiles.nth(1).click({ modifiers: ["Control"] });
+  await tiles.nth(1).click({ modifiers: ["ControlOrMeta"] });
   await page.keyboard.press("c");
   await expect(page.getByTestId("compare-view")).toBeVisible();
   await page.keyboard.press("e");
@@ -117,7 +117,7 @@ test("develops a photo with history, undo, snapshots and copy/paste", async ({ p
   // Copy settings and paste them onto the other photo (selected with ctrl-click in the filmstrip).
   await page.getByTestId("copy-settings").click();
   await page.getByRole("dialog").getByRole("button", { name: "Copy" }).click();
-  await page.getByTestId("filmstrip").locator("[data-photo-id]").nth(1).click({ modifiers: ["Control"] });
+  await page.getByTestId("filmstrip").locator("[data-photo-id]").nth(1).click({ modifiers: ["ControlOrMeta"] });
   await page.getByTestId("paste-settings").click();
   await expect(page.getByText("Pasted onto 1 photo.")).toBeVisible();
 
@@ -189,14 +189,14 @@ test("keywords on a selection are added, not overwritten; panels collapse and re
   await keywords.press("Enter");
 
   // Both selected, the second is active: focusing and leaving the field changes nothing.
-  await tiles.nth(0).click({ modifiers: ["Control"] });
+  await tiles.nth(0).click({ modifiers: ["ControlOrMeta"] });
   await keywords.focus();
   await keywords.blur();
   await tiles.nth(1).click();
   await expect(keywords).toHaveValue("beta");
 
   // Adding a keyword with both selected keeps each photo's own keywords.
-  await tiles.nth(0).click({ modifiers: ["Control"] });
+  await tiles.nth(0).click({ modifiers: ["ControlOrMeta"] });
   await keywords.fill("alpha, shared");
   await keywords.press("Enter");
   await tiles.nth(1).click();

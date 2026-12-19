@@ -4,15 +4,23 @@ import { collectFromDataTransfer, collectFromFileList, combineSelections, emptyS
 // Stand-ins for the browser's FileSystemEntry API, which a dropped folder is read through.
 // Directories hand out their children in small batches, as Chromium does (100 at a time).
 let opened = 0; // files read through file(), to check that what is not imported is never opened
+let openNow = 0; // file() calls still running
+let mostOpenAtOnce = 0;
 
-function fileEntry(name: string, opts: { unreadable?: boolean } = {}): FileSystemEntry {
+function fileEntry(name: string, opts: { unreadable?: boolean; delayMs?: number } = {}): FileSystemEntry {
   return {
     isFile: true,
     isDirectory: false,
     name,
     file: (resolve: (f: File) => void, reject: (e: Error) => void) => {
       opened++;
-      setTimeout(() => (opts.unreadable ? reject(new Error("NotFoundError")) : resolve(new File(["x"], name))));
+      openNow++;
+      mostOpenAtOnce = Math.max(mostOpenAtOnce, openNow);
+      setTimeout(() => {
+        openNow--;
+        if (opts.unreadable) reject(new Error("NotFoundError"));
+        else resolve(new File(["x"], name));
+      }, opts.delayMs ?? 0);
     },
   } as unknown as FileSystemEntry;
 }
@@ -77,11 +85,61 @@ describe("collectFromDataTransfer", () => {
     opened = 0;
     const result = await collectFromDataTransfer(drop([dirEntry("Big", [...many, fileEntry("readme.txt")], { batch: 100 })]));
     expect(result.files).toHaveLength(MAX_FILES);
+    expect(result.files[MAX_FILES - 1].name).toBe(`Big/img${MAX_FILES - 1}.jpg`);
     expect(opened).toBe(MAX_FILES);
     expect(result.overLimit).toEqual([`Big/img${MAX_FILES}.jpg`, `Big/img${MAX_FILES + 1}.jpg`, `Big/img${MAX_FILES + 2}.jpg`]);
     expect(result.skipped).toEqual(["Big/readme.txt"]);
     expect(selectionNotes(result)).toEqual(["1 other file ignored", "3 photos over the limit of 20,000 per import not added"]);
-  }, 30_000);
+    // Files are opened in parallel: about 1 s here, where one at a time took over 20 s. The default
+    // 5 s test timeout guards this, with room to spare on a busy machine.
+  });
+
+  it("opens several files at once but never more than the pool size", async () => {
+    const many = Array.from({ length: 200 }, (_, i) => fileEntry(`img${i}.jpg`, { delayMs: 2 }));
+    mostOpenAtOnce = 0;
+    await collectFromDataTransfer(drop([dirEntry("Pool", many, { batch: 100 })]));
+    expect(mostOpenAtOnce).toBeGreaterThan(1);
+    expect(mostOpenAtOnce).toBeLessThanOrEqual(32);
+  });
+
+  it("keeps walk order when files open out of order", async () => {
+    // Earlier files take longer, so they finish last.
+    const files = Array.from({ length: 10 }, (_, i) => fileEntry(`f${i}.jpg`, { delayMs: 20 - 2 * i }));
+    const result = await collectFromDataTransfer(drop([dirEntry("Slow", files, { batch: 3 })]));
+    expect(result.files.map((f) => f.name)).toEqual(files.map((_, i) => `Slow/f${i}.jpg`));
+  });
+
+  it("lets an unreadable file free its place under the limit, like a one-by-one walk", async () => {
+    const many = [
+      fileEntry("gone.jpg", { unreadable: true }),
+      ...Array.from({ length: MAX_FILES + 1 }, (_, i) => fileEntry(`img${i}.jpg`)),
+    ];
+    opened = 0;
+    const result = await collectFromDataTransfer(drop([dirEntry("Card", many, { batch: 100 })]));
+    expect(result.files).toHaveLength(MAX_FILES);
+    expect(result.unreadable).toEqual(["Card/gone.jpg"]);
+    expect(result.overLimit).toEqual([`Card/img${MAX_FILES}.jpg`]);
+    expect(opened).toBe(MAX_FILES + 1); // the unreadable one plus the photos taken
+  });
+
+  it("lists unreadable files and folders in walk order", async () => {
+    const result = await collectFromDataTransfer(
+      drop([
+        fileEntry("first.jpg", { unreadable: true, delayMs: 10 }),
+        dirEntry("Broken", [fileEntry("a.jpg"), fileEntry("b.jpg")], { batch: 1, failAfter: 1 }),
+        fileEntry("last.jpg", { unreadable: true }),
+      ]),
+    );
+    expect(result.files.map((f) => f.name)).toEqual(["Broken/a.jpg"]);
+    expect(result.unreadable).toEqual(["first.jpg", "Broken/", "last.jpg"]);
+  });
+
+  it("handles a drop of only empty folders and non-photos", async () => {
+    opened = 0;
+    const result = await collectFromDataTransfer(drop([dirEntry("Empty", []), fileEntry("notes.txt")]));
+    expect(result).toEqual({ files: [], skipped: ["notes.txt"], overLimit: [], unreadable: [] });
+    expect(opened).toBe(0);
+  });
 
   it("falls back to the plain file list when the drop has no entries", async () => {
     const result = await collectFromDataTransfer(drop([null], [new File(["x"], "a.jpg"), new File(["x"], "b.doc")]));

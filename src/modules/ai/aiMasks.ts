@@ -130,9 +130,16 @@ export class AiMaskCache {
   }
 }
 
+/**
+ * The worker keeps its models and their WebAssembly memory (a few hundred MB) loaded between
+ * requests; after this long without one it is stopped to give that memory back.
+ */
+const AI_IDLE_MS = 60_000;
+
 const channel = new WorkerChannel<SegmentRequest, SegmentResponse>(
   () => new Worker(new URL("./segment.worker.ts", import.meta.url), { type: "module" }),
   () => ({ ok: false, error: "AI masks need web workers, which are not available here." }),
+  AI_IDLE_MS,
 );
 
 /** A computation that takes longer (from when the worker receives it) is stopped: a stalled worker. */

@@ -71,6 +71,24 @@ test("choosing a folder imports the photos in it and its subfolders and ignores 
   }
 });
 
+// A missing public/vendor/libraw used to fail with only "Importing a module script failed"
+// (missing index.js) or hang forever (missing worker.js). Both now name the problem and the fix.
+for (const missing of ["index.js", "worker.js"]) {
+  test(`a missing RAW decoder file (${missing}) is reported with a readable message`, async ({ page }) => {
+    await page.route(`**/vendor/libraw/${missing}`, (route) => route.fulfill({ status: 404, body: "Not found" }));
+    await page.getByTestId("open-import").click();
+    await page.getByTestId("import-file-input").setInputFiles([CR2, JPEG_A]);
+    await page.getByTestId("start-import").click();
+
+    const report = page.getByTestId("import-report");
+    await expect(report).toContainText("1 imported", { timeout: 60_000 });
+    await expect(report).toContainText("1 failed");
+    await expect(report.getByRole("listitem").filter({ hasText: path.basename(CR2) })).toContainText(
+      "The RAW decoder is missing. Run `npm install`",
+    );
+  });
+}
+
 test("shows which file is being imported while an import runs", async ({ page }) => {
   await page.getByTestId("open-import").click();
   // The RAW file goes first and takes seconds to decode, long enough to read the progress.

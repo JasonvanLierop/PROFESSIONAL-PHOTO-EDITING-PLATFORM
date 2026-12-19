@@ -46,6 +46,11 @@ interface Props {
   box: [number, number];
   /** Pixel size of the preview frame on screen. */
   previewSize: [number, number];
+  /**
+   * Whether the user zoomed in past "fit". At fit the full-resolution original is never loaded:
+   * it costs up to a gigabyte or more per photo, for a sharpness gain hardly visible at that size.
+   */
+  zoomedIn: boolean;
   /** The settings shown, or null when no detail may be shown (before/after, crop tool, CPU preview…). */
   settings: DevelopSettings | null;
   overlayMaskId: string | null;
@@ -53,13 +58,13 @@ interface Props {
 
 /**
  * Full-resolution detail over the Develop preview. The preview is rendered from a copy of at
- * most 2560 px; once it is enlarged on screen (zoomed in beyond one preview pixel per device
- * pixel), the visible part is rendered again from the full-resolution original and drawn on top,
+ * most 2560 px; once the user zooms in past "fit" and the preview is enlarged on screen (beyond
+ * one preview pixel per device pixel), the visible part is rendered again from the full-resolution original and drawn on top,
  * so what is checked at 100 % and above is the photo's own detail. The detail follows the view
  * as it pans and is rendered anew once the view and the settings rest; after a settings change
  * the stale detail is hidden at once.
  */
-export function DetailView({ rect, box, previewSize, settings, overlayMaskId }: Props) {
+export function DetailView({ rect, box, previewSize, zoomedIn, settings, overlayMaskId }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const renderer = useRef<DetailRenderer | null>(null);
   const fills = useRef<FillPrefetcher | null>(null);
@@ -72,7 +77,7 @@ export function DetailView({ rect, box, previewSize, settings, overlayMaskId }: 
 
   const dpr = typeof window === "undefined" ? 1 : window.devicePixelRatio || 1;
   const enlarged = previewSize[0] > 0 && (rect.width / previewSize[0]) * dpr > 1.01;
-  const wanted = !!settings && !!photo && enlarged;
+  const wanted = !!settings && !!photo && zoomedIn && enlarged;
   const photoId = photo?.id ?? null;
   const fullImage = full && full.photoId === photoId ? full.image : null;
 
