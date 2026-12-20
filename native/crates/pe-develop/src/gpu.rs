@@ -4,8 +4,13 @@
 //! The source image is uploaded once ([`GpuRenderer::set_source`]); each render only uploads the
 //! parameters and the tone LUT. Without blur-based settings a render is one dispatch plus the
 //! read-back; each blur pass (noise reduction, dehaze, clarity, texture, mask clarity, the light
-//! buffers of the creative looks, sharpening) adds its own dispatches, in the order of
-//! pipeline.rs. Mask planes (brush strokes, AI selections) are uploaded when they change.
+//! buffers of the creative looks, sharpening, the background estimates) adds its own dispatches,
+//! in the order of pipeline.rs. Mask planes (brush strokes, AI selections) are uploaded when they
+//! change.
+//!
+//! Retouch spots are drawn on the CPU, as in the web app: the first render with spots reads the
+//! source back once, and every render uploads only the patches around the spots that changed
+//! (see retouch/). The source on the GPU is then the retouched one.
 //!
 //! Images of any size render: a render whose buffers would exceed the GPU's binding limit is done
 //! in tiles (gpu/tiles.rs) with the same result, and a source larger than one buffer is kept in
@@ -20,12 +25,14 @@ use std::time::Instant;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
+use crate::background::Replacement;
 use crate::color::{conversion_matrix, ColorSpace, Mat3, Vec3};
 use crate::cpu::dehaze::{estimate_atmosphere, stats_proxy, NO_ATMOSPHERE, STATS_PROXY_SIZE};
 use crate::cpu::filters::{gaussian_kernel, MAX_KERNEL_RADIUS};
 use crate::masks::settings::{MAX_COMPONENTS, MAX_MASKS};
 use crate::params::{GradeParams, RenderParams, MAX_POINT_COLORS};
 use crate::pipeline::{Segment, Stage};
+use crate::retouch::{RetouchPatcher, RetouchSpot};
 use crate::tone_lut::LUT_SIZE;
 use crate::LinearImage;
 use planes::{PlaneInfo, PlaneLayout, PlanePass, PlaneSlot, Reduce};
@@ -43,6 +50,7 @@ const SHADER: &str = concat!(
     include_str!("shaders/noise_reduction.wgsl"),
     include_str!("shaders/masks.wgsl"),
     include_str!("shaders/creative.wgsl"),
+    include_str!("shaders/background.wgsl"),
 );
 
 /// Binding numbers of group 0 (see develop.wgsl). Each entry point uses a subset of them.
@@ -65,8 +73,11 @@ mod binding {
 const MAX_STORAGE_BUFFERS: u32 = 5;
 /// Bytes per pixel of an encoded image between passes (vec4<f32>, as the source).
 const IMAGE_BYTES_PER_PIXEL: u64 = 16;
-/// Bytes per pixel of the float output (encoded working and output RGB).
-const FLOAT_OUTPUT_BYTES_PER_PIXEL: u64 = 24;
+/// Floats per pixel of the float output: encoded working RGB, output RGB and alpha.
+const FLOAT_OUTPUT_FLOATS: usize = 7;
+const FLOAT_OUTPUT_BYTES_PER_PIXEL: u64 = FLOAT_OUTPUT_FLOATS as u64 * 4;
+/// Largest piece of the source read back at once for retouching.
+const READBACK_CHUNK: u64 = 64 << 20;
 
 /// `PassArgs` in develop.wgsl: the arguments of one dispatch.
 #[repr(C)]
@@ -149,6 +160,10 @@ struct GpuParams {
     soft_plane: PlaneInfo,
     tilt_near_plane: PlaneInfo,
     tilt_far_plane: PlaneInfo,
+    background: [u32; 4],
+    background_color: [f32; 4],
+    background_edge_plane: PlaneInfo,
+    background_blur_plane: PlaneInfo,
     window: [u32; 4],
     src_window: [u32; 4],
 }
@@ -217,7 +232,7 @@ impl GpuMasks {
 
 impl GpuParams {
     /// The parameters of a render; each window fills in its windows and planes.
-    fn new(p: &RenderParams, to_output: &Mat3, with_floats: bool, atmosphere: Vec3) -> Self {
+    fn new(p: &RenderParams, layout: &PlaneLayout, to_output: &Mat3, with_floats: bool, atmosphere: Vec3) -> Self {
         let bands = |v: &[f64; 8]| -> [[f32; 4]; 2] { std::array::from_fn(|half| std::array::from_fn(|i| v[half * 4 + i] as f32)) };
         let grade = |g: &GradeParams| [g.tint[0] as f32, g.tint[1] as f32, g.tint[2] as f32, g.lum as f32];
         let geo = &p.geometry;
@@ -282,6 +297,13 @@ impl GpuParams {
             soft_plane: PlaneInfo::default(),
             tilt_near_plane: PlaneInfo::default(),
             tilt_far_plane: PlaneInfo::default(),
+            background: p.background.as_ref().map_or([0; 4], |bg| {
+                let subject = &bg.subject;
+                [bg.replacement as u32, layout.offset_of(subject), subject.width(), subject.height()]
+            }),
+            background_color: p.background.as_ref().map_or([0.0; 4], |bg| vec3(bg.color, 0.0)),
+            background_edge_plane: PlaneInfo::default(),
+            background_blur_plane: PlaneInfo::default(),
             window: [0; 4],
             src_window: [0; 4],
         }
@@ -299,6 +321,8 @@ impl GpuParams {
             PlaneSlot::TiltNear => &mut self.tilt_near_plane,
             PlaneSlot::TiltFar => &mut self.tilt_far_plane,
             PlaneSlot::Sharpen => &mut self.sharpen_plane,
+            PlaneSlot::BackgroundEdge => &mut self.background_edge_plane,
+            PlaneSlot::BackgroundBlur => &mut self.background_blur_plane,
         };
         *field = info;
     }
@@ -355,8 +379,16 @@ struct Source {
     /// unless the source is larger than one buffer may be.
     bands: Vec<wgpu::Buffer>,
     rows_per_band: u32,
-    /// Small CPU copy for image statistics (dehaze atmosphere), as in the web app.
+    /// Small CPU copy for image statistics (dehaze atmosphere), as in the web app: of the
+    /// original, also when the source is retouched.
     proxy: LinearImage,
+    /// While the source is retouched: the original and the spots drawn.
+    retouch: Option<SourceRetouch>,
+}
+
+struct SourceRetouch {
+    original: LinearImage,
+    patcher: RetouchPatcher,
 }
 
 /// One compute pipeline per entry point of the shaders.
@@ -367,6 +399,7 @@ struct Pipelines {
     dark_downsample: wgpu::ComputePipeline,
     luma_downsample: wgpu::ComputePipeline,
     light_downsample: wgpu::ComputePipeline,
+    background_downsample: wgpu::ComputePipeline,
     blur: wgpu::ComputePipeline,
 }
 
@@ -412,6 +445,9 @@ pub struct GpuOutput {
     pub encoded: Vec<f32>,
     /// With `with_floats`: encoded output-space RGB (3 floats per pixel).
     pub output: Vec<f32>,
+    /// With `with_floats`, where the background is removed: straight alpha per pixel (RGBA8
+    /// always carries it).
+    pub alpha: Option<Vec<f32>>,
     pub timings: GpuTimings,
     /// The number of tiles the render was split into (1: in one piece).
     pub tiles: usize,
@@ -478,6 +514,7 @@ impl GpuRenderer {
             dark_downsample: pipeline("dark_downsample"),
             luma_downsample: pipeline("luma_downsample"),
             light_downsample: pipeline("light_downsample"),
+            background_downsample: pipeline("background_downsample"),
             blur: pipeline("blur"),
         };
         let max_binding = (adapter_limits.max_storage_buffer_binding_size as u64).min(adapter_limits.max_buffer_size);
@@ -526,12 +563,40 @@ impl GpuRenderer {
                 self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("source"),
                     contents: bytemuck::cast_slice(band),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    // Copied from when read back, written to by retouch patches.
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
                 })
             })
             .collect();
         let proxy = stats_proxy(image, STATS_PROXY_SIZE).into_owned();
-        self.source = Some(Source { width: image.width, height: image.height, bands, rows_per_band, proxy });
+        self.source = Some(Source { width: image.width, height: image.height, bands, rows_per_band, proxy, retouch: None });
+        Ok(())
+    }
+
+    /// Draws `spots` on the source (validated, see [`RenderParams::retouch`]): uploads the
+    /// patches around the spots that changed since the last render. The first spots read the
+    /// original back; once no spot is left, the source is the original again and the CPU copy is
+    /// dropped.
+    fn update_retouch(&mut self, spots: &[RetouchSpot]) -> Result<(), GpuError> {
+        let src = self.source.as_mut().ok_or(GpuError::NoSource)?;
+        if src.retouch.is_none() {
+            if spots.is_empty() {
+                return Ok(());
+            }
+            let original = read_source(&self.device, &self.queue, src)?;
+            src.retouch = Some(SourceRetouch { original, patcher: RetouchPatcher::default() });
+        }
+        let retouch = src.retouch.as_mut().expect("set above");
+        for patch in retouch.patcher.update(&retouch.original, spots) {
+            for (y, row) in patch.rows() {
+                let (band, row_in_band) = (y as u32 / src.rows_per_band, y as u32 % src.rows_per_band);
+                let offset = (row_in_band as u64 * src.width as u64 + patch.rect.x0 as u64) * IMAGE_BYTES_PER_PIXEL;
+                self.queue.write_buffer(&src.bands[band as usize], offset, bytemuck::cast_slice(row));
+            }
+        }
+        if spots.is_empty() {
+            src.retouch = None;
+        }
         Ok(())
     }
 
@@ -541,6 +606,8 @@ impl GpuRenderer {
         let src = self.source.as_ref().ok_or(GpuError::NoSource)?;
         p.assert_source_size(src.width, src.height);
         let start = Instant::now();
+        self.update_retouch(&p.retouch)?;
+        let src = self.source.as_ref().ok_or(GpuError::NoSource)?;
         let atmosphere = if p.dehaze != 0.0 { estimate_atmosphere(&src.proxy, &p.linear_matrix) } else { NO_ATMOSPHERE };
         let plan = self.plan(p, with_floats)?;
         self.prepare_buffers(p, &plan);
@@ -555,7 +622,8 @@ impl GpuRenderer {
         };
         let read_rgba = readback("rgba8 read", plan.max_tile * 4);
         let read_f32 = with_floats.then(|| readback("floats read", plan.max_tile * FLOAT_OUTPUT_BYTES_PER_PIXEL));
-        let mut results = Results::new(plan.width, plan.height, with_floats);
+        let removed = p.background.as_ref().is_some_and(|bg| bg.replacement == Replacement::Remove);
+        let mut results = Results::new(plan.width, plan.height, with_floats, removed);
         let mut readback_ms = 0.0;
         for &tile in &plan.tiles {
             let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("develop") });
@@ -566,7 +634,7 @@ impl GpuRenderer {
                 encoder.copy_buffer_to_buffer(from, 0, to, 0, bytes);
             }
             self.queue.submit([encoder.finish()]);
-            self.map_for_reading(reads.iter().map(|&(_, to, bytes)| (to, bytes)))?;
+            map_for_reading(&self.device, reads.iter().map(|&(_, to, bytes)| (to, bytes)))?;
 
             let t = Instant::now();
             let view = |buffer: &wgpu::Buffer, bytes| buffer.slice(..bytes).get_mapped_range().map_err(|e| GpuError::Readback(e.to_string()));
@@ -581,8 +649,8 @@ impl GpuRenderer {
             readback_ms += t.elapsed().as_secs_f64() * 1e3;
         }
         let compute_ms = start.elapsed().as_secs_f64() * 1e3 - readback_ms;
-        let Results { rgba8, encoded, output, .. } = results;
-        Ok(GpuOutput { width: plan.width, height: plan.height, rgba8, encoded, output, timings: GpuTimings { compute_ms, readback_ms }, tiles: plan.tiles.len() })
+        let Results { rgba8, encoded, output, alpha, .. } = results;
+        Ok(GpuOutput { width: plan.width, height: plan.height, rgba8, encoded, output, alpha, timings: GpuTimings { compute_ms, readback_ms }, tiles: plan.tiles.len() })
     }
 
     /// How to split a render of `p`: in one piece when its output has at most
@@ -661,7 +729,7 @@ impl GpuRenderer {
             plan,
             segments: p.segments(),
             image_count: image_count(p),
-            params: GpuParams::new(p, &to_output, with_floats, atmosphere),
+            params: GpuParams::new(p, &plan.layout, &to_output, with_floats, atmosphere),
             lut: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tone lut"),
                 contents: bytemuck::cast_slice(&p.tone_lut),
@@ -779,24 +847,6 @@ impl GpuRenderer {
         (buffer, part)
     }
 
-    /// Maps the first bytes of each buffer for reading and waits until they are.
-    fn map_for_reading<'b>(&self, buffers: impl Iterator<Item = (&'b wgpu::Buffer, u64)>) -> Result<(), GpuError> {
-        let (tx, rx) = mpsc::channel();
-        let mut waits = 0;
-        for (buffer, bytes) in buffers {
-            let tx = tx.clone();
-            buffer.slice(..bytes).map_async(wgpu::MapMode::Read, move |r| {
-                let _ = tx.send(r);
-            });
-            waits += 1;
-        }
-        self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).map_err(|e| GpuError::Readback(e.to_string()))?;
-        for _ in 0..waits {
-            rx.recv().map_err(|e| GpuError::Readback(e.to_string()))?.map_err(|e| GpuError::Readback(e.to_string()))?;
-        }
-        Ok(())
-    }
-
     fn uniform(&self, label: &str, contents: &[u8]) -> wgpu::Buffer {
         self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::UNIFORM })
     }
@@ -826,6 +876,7 @@ impl GpuRenderer {
             Reduce::Luma => (&self.pipelines.luma_downsample, 0),
             Reduce::DarkChannel => (&self.pipelines.dark_downsample, 0),
             Reduce::Light(spread) => (&self.pipelines.light_downsample, spread as u32),
+            Reduce::Background => (&self.pipelines.background_downsample, 0),
         };
         let planes = self.scratch.planes.as_ref().expect("allocated by prepare_buffers");
         let mode = [info.factor, spread, info.origin[0], info.origin[1]];
@@ -872,30 +923,78 @@ struct Results {
     rgba8: Vec<u8>,
     encoded: Vec<f32>,
     output: Vec<f32>,
+    alpha: Option<Vec<f32>>,
 }
 
 impl Results {
-    fn new(width: u32, height: u32, with_floats: bool) -> Self {
+    /// `with_alpha`: keep the float alpha (renders whose background is removed).
+    fn new(width: u32, height: u32, with_floats: bool, with_alpha: bool) -> Self {
         let pixels = width as usize * height as usize;
         let floats = if with_floats { pixels * 3 } else { 0 };
-        Results { width: width as usize, rgba8: vec![0; pixels * 4], encoded: vec![0.0; floats], output: vec![0.0; floats] }
+        let alpha = (with_floats && with_alpha).then(|| vec![0.0; pixels]);
+        Results { width: width as usize, rgba8: vec![0; pixels * 4], encoded: vec![0.0; floats], output: vec![0.0; floats], alpha }
     }
 
-    /// Copies a tile's results into place: RGBA8, and the floats (6 per pixel: encoded working
-    /// RGB, then output RGB) when the render has them.
+    /// Copies a tile's results into place: RGBA8, and the floats (FLOAT_OUTPUT_FLOATS per pixel:
+    /// encoded working RGB, output RGB, alpha) when the render has them.
     fn add(&mut self, tile: Rect, rgba8: &[u8], floats: Option<&[f32]>) {
+        const N: usize = FLOAT_OUTPUT_FLOATS;
         let tw = tile.width as usize;
         for row in 0..tile.height as usize {
             let start = (tile.y as usize + row) * self.width + tile.x as usize;
             self.rgba8[start * 4..(start + tw) * 4].copy_from_slice(&rgba8[row * tw * 4..(row + 1) * tw * 4]);
             let Some(floats) = floats else { continue };
-            for (i, px) in floats[row * tw * 6..(row + 1) * tw * 6].chunks_exact(6).enumerate() {
+            for (i, px) in floats[row * tw * N..(row + 1) * tw * N].chunks_exact(N).enumerate() {
                 let j = (start + i) * 3;
                 self.encoded[j..j + 3].copy_from_slice(&px[..3]);
-                self.output[j..j + 3].copy_from_slice(&px[3..]);
+                self.output[j..j + 3].copy_from_slice(&px[3..6]);
+                if let Some(alpha) = &mut self.alpha {
+                    alpha[start + i] = px[6];
+                }
             }
         }
     }
+}
+
+/// Reads the source back from the GPU, in pieces of at most READBACK_CHUNK bytes.
+fn read_source(device: &wgpu::Device, queue: &wgpu::Queue, src: &Source) -> Result<LinearImage, GpuError> {
+    let total = src.width as u64 * src.height as u64 * IMAGE_BYTES_PER_PIXEL;
+    let mut data: Vec<f32> = Vec::with_capacity((total / 4) as usize);
+    let staging_size = READBACK_CHUNK.min(total);
+    let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
+    let staging = device.create_buffer(&wgpu::BufferDescriptor { label: Some("source read"), size: staging_size, usage, mapped_at_creation: false });
+    for band in &src.bands {
+        let mut offset = 0;
+        while offset < band.size() {
+            let bytes = (band.size() - offset).min(staging_size);
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("source read") });
+            encoder.copy_buffer_to_buffer(band, offset, &staging, 0, bytes);
+            queue.submit([encoder.finish()]);
+            map_for_reading(device, [(&staging, bytes)].into_iter())?;
+            data.extend_from_slice(bytemuck::cast_slice(&staging.slice(..bytes).get_mapped_range().map_err(|e| GpuError::Readback(e.to_string()))?));
+            staging.unmap();
+            offset += bytes;
+        }
+    }
+    Ok(LinearImage { width: src.width, height: src.height, data })
+}
+
+/// Maps the first bytes of each buffer for reading and waits until they are.
+fn map_for_reading<'b>(device: &wgpu::Device, buffers: impl Iterator<Item = (&'b wgpu::Buffer, u64)>) -> Result<(), GpuError> {
+    let (tx, rx) = mpsc::channel();
+    let mut waits = 0;
+    for (buffer, bytes) in buffers {
+        let tx = tx.clone();
+        buffer.slice(..bytes).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        waits += 1;
+    }
+    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).map_err(|e| GpuError::Readback(e.to_string()))?;
+    for _ in 0..waits {
+        rx.recv().map_err(|e| GpuError::Readback(e.to_string()))?.map_err(|e| GpuError::Readback(e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Makes `slot` a storage buffer of at least `size` bytes, keeping the current one if it fits.

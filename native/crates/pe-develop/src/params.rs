@@ -3,12 +3,14 @@
 //! [`RenderParams`], so every slider-to-maths decision lives here.
 
 use crate::auto::AutoAnalysis;
+use crate::background::BackgroundParams;
 use crate::color::{hsv_to_rgb, luma, mul_mat3, white_balance_gains, Mat3, Vec3};
 use crate::creative::CreativeParams;
 use crate::geometry::GeometryParams;
 use crate::masks::{build_mask_params, AiPlanes, MaskParams};
 use crate::profiles::resolve_effective_settings;
-use crate::settings::{Calibration, DevelopSettings, GradeWheel, PointColor};
+use crate::retouch::RetouchSpot;
+use crate::settings::{BackgroundMode, Calibration, DevelopSettings, GradeWheel, PointColor};
 use crate::tone_lut::build_tone_lut;
 use crate::f32r;
 
@@ -139,8 +141,14 @@ pub struct RenderParams {
     pub masks: Vec<MaskParams>,
     /// Source width and height divided by the long side (mask distances use this space).
     pub mask_aspect: [f64; 2],
-    /// AI targets that active masks need but the context does not have; those masks are left out.
+    /// AI targets that active masks or the background replacement need but the context does not
+    /// have; those masks, and the replacement, are left out.
     pub ai_pending: Vec<String>,
+
+    /// Retouch spots (validated), drawn on the source before every other stage (see retouch/).
+    pub retouch: Vec<RetouchSpot>,
+    /// Background replacement, after every other stage; None while the background is kept.
+    pub background: Option<BackgroundParams>,
 }
 
 impl RenderParams {
@@ -230,6 +238,12 @@ pub fn build_render_params(settings: &DevelopSettings, ctx: &RenderContext) -> R
     let mask_set = build_mask_params(&s.masks, mask_aspect, ctx.overlay_mask_id.as_deref(), &ctx.ai_planes);
     let geometry = GeometryParams::new(&s, ctx.src_width, ctx.src_height, ctx.auto.lateral_ca.unwrap_or_default());
     let creative = CreativeParams::new(&s.creative, long_side, scale, geometry.crop_size);
+    // The background replacement waits for its AI plane like a mask does.
+    let background = BackgroundParams::new(&s.background, &ctx.ai_planes, long_side, scale);
+    let mut ai_pending = mask_set.ai_pending;
+    if background.is_none() && s.background.mode != BackgroundMode::Keep && !ai_pending.contains(&s.background.subject) {
+        ai_pending.push(s.background.subject.clone());
+    }
 
     RenderParams {
         geometry,
@@ -287,6 +301,9 @@ pub fn build_render_params(settings: &DevelopSettings, ctx: &RenderContext) -> R
 
         masks: mask_set.masks,
         mask_aspect,
-        ai_pending: mask_set.ai_pending,
+        ai_pending,
+
+        retouch: s.retouch,
+        background,
     }
 }

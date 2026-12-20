@@ -1,12 +1,13 @@
 //! The blur building blocks (blurred luma, dark channel, atmosphere, stats proxy, the light
-//! buffers of the creative looks) must match the TypeScript filters, including the
-//! reduced-resolution paths that the small golden renders do not reach.
+//! buffers of the creative looks, the background estimates) must match the TypeScript filters,
+//! including the reduced-resolution paths that the small golden renders do not reach.
 
 mod common;
 
+use pe_develop::cpu::background::background_buffer;
 use pe_develop::cpu::creative::light_buffer;
 use pe_develop::cpu::dehaze::{dark_channel, estimate_atmosphere, stats_proxy};
-use pe_develop::cpu::filters::{blurred_luma, ReducedPlane};
+use pe_develop::cpu::filters::{blurred_luma, Plane, ReducedPlane};
 use pe_develop::cpu::RgbImage;
 use pe_develop::creative::{LightSpec, Spread};
 
@@ -80,6 +81,28 @@ fn light_buffers_match() {
             let read = got.at(x as u32, y as u32);
             for (got, want) in read.iter().zip([r, g, b]) {
                 assert!((got - want).abs() < 1e-12, "light {spread:?} at ({x}, {y}): {read:?} vs {:?}", [r, g, b]);
+            }
+        }
+    }
+}
+
+#[test]
+fn background_buffers_match() {
+    let golden = common::load();
+    let f = &golden.filters;
+    let img = rgb(&golden.filter_image());
+    let coverage = Plane { width: f.width, height: f.height, data: f.coverage.clone() };
+    assert!(f.background_buffers.iter().all(|b| b.factor > 1), "covers downsampled background buffers");
+    for want in &f.background_buffers {
+        let got = background_buffer(&img, &coverage, want.sigma);
+        for (c, channel) in got.channels.iter().enumerate() {
+            let plane = common::GoldenPlane { factor: want.factor, width: want.width, height: want.height, plane: want.rgba.iter().skip(c).step_by(4).copied().collect() };
+            assert_plane(&format!("background σ {} channel {c}", want.sigma), channel, &plane);
+        }
+        for &[x, y, r, g, b, k] in &want.samples {
+            let read = got.at(x as u32, y as u32);
+            for (got, want) in read.iter().zip([r, g, b, k]) {
+                assert!((got - want).abs() < 1e-12, "background at ({x}, {y}): {read:?} vs {:?}", [r, g, b, k]);
             }
         }
     }

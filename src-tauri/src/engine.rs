@@ -318,8 +318,9 @@ mod tests {
     fn reads_only_settings_it_renders_completely() {
         let settings = serde_json::json!({ "light": { "exposure": 0.5 }, "detail": { "sharpening": { "amount": 40 } } });
         assert_eq!(supported_settings(settings).unwrap().light.exposure, 0.5);
-        let retouch = serde_json::json!({ "retouch": [{ "kind": "heal" }], "background": { "mode": "blur" } });
-        assert_eq!(supported_settings(retouch).unwrap_err(), ["background.mode", "retouch"]);
+        // Retouching is rendered; a background replacement needs the subject's AI plane.
+        let retouched = serde_json::json!({ "retouch": [{ "kind": "heal" }], "background": { "mode": "blur" } });
+        assert_eq!(supported_settings(retouched).unwrap_err(), ["background.mode"]);
         let ai = serde_json::json!({ "masks": [{ "components": [{ "type": "ai", "target": "sky" }], "adjust": { "exposure": 1 } }] });
         assert_eq!(supported_settings(ai).unwrap_err(), ["masks.0.components.0"]);
         let unreadable = supported_settings(serde_json::json!({ "light": { "exposure": "bright" } })).unwrap_err();

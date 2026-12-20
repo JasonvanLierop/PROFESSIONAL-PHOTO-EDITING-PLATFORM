@@ -10,12 +10,16 @@ import { fileURLToPath } from "node:url";
 import { test } from "vitest";
 import { analyzeImage } from "@/modules/develop/auto";
 import { conversionMatrix, decode } from "@/modules/develop/color";
+import { STATS_PROXY_SIZE } from "@/modules/develop/previewRenderer";
+import { backgroundBuffer, BACKGROUND_MODE_IDS } from "@/modules/develop/pipeline/background";
 import { buildRenderParams } from "@/modules/develop/pipeline/params";
 import { darkChannel, estimateAtmosphere, outputTransform, renderCpu } from "@/modules/develop/pipeline/cpuRenderer";
 import { downscaleImage } from "@/modules/develop/pipeline/convert";
-import { lightBuffer, sampleLight, Spread } from "@/modules/develop/pipeline/creative";
+import { lightBuffer, sampleBuffer, sampleLight, Spread } from "@/modules/develop/pipeline/creative";
 import { blurredLuma } from "@/modules/develop/pipeline/filters";
-import { createImage, type FloatImage, type Plane } from "@/modules/develop/pipeline/image";
+import { createImage, createPlane, type FloatImage, type Plane } from "@/modules/develop/pipeline/image";
+import { applyRetouch, spotRect } from "@/modules/develop/pipeline/retouchOps";
+import { newSpot, type RetouchSpot, type SpotKind } from "@/modules/develop/retouch";
 import { newPointColor, type PointColor } from "@/modules/develop/pointColor";
 import { defaultLocalAdjustments, newComponent, type BrushStroke, type ComponentMode, type LocalAdjustments, type Mask, type MaskComponent } from "@/modules/develop/masks";
 import type { AiPlaneLookup } from "@/modules/ai/segmentTypes";
@@ -91,6 +95,8 @@ interface Case {
   aiPlanes?: Array<keyof typeof AI_PLANES>;
   /** Settings the Rust port must report as not rendered (AI selections without a plane). */
   unsupported?: string[];
+  /** Fails the generator unless the retouch spots change the input (guards against no-op spots). */
+  retouchChanges?: boolean;
 }
 
 /**
@@ -550,7 +556,106 @@ const CASES: Case[] = [
     isRaw: true,
     patch: { whiteBalance: { mode: "auto" }, optics: { chromaticAberration: 40, caRedCyan: 30 }, crop: { ...crop(0.05, 0.1, 0.9, 0.95), angle: -5 } },
   },
+
+  // Retouching, on the source before every other stage (radii in fractions of the long side: 0.1
+  // is 3.2 pixels here). The fills of remove spots are covered on larger images (RETOUCH_CASES).
+  { name: "retouch_heal", isRaw: false, retouchChanges: true, patch: { retouch: [spot("heal", 0.3, 0.4, 0.12, { sx: 0.7, sy: 0.65 })] } },
+  { name: "retouch_clone", isRaw: false, retouchChanges: true, patch: { retouch: [spot("clone", 0.6, 0.3, 0.12, { sx: 0.25, sy: 0.75 })] } },
+  { name: "retouch_remove", isRaw: false, retouchChanges: true, patch: { retouch: [spot("remove", 0.5, 0.45, 0.08)] } },
+  // Strongly red pixels lie at the left and right ends of the hue sweep.
+  { name: "retouch_red_eye", isRaw: false, retouchChanges: true, patch: { retouch: [spot("redEye", 0.06, 0.3, 0.1, { darken: 80 }), spot("redEye", 0.97, 0.6, 0.08)] } },
+  // Each spot is drawn from the original pixels, blended over the previous ones in list order.
+  {
+    name: "retouch_overlapping",
+    isRaw: false,
+    retouchChanges: true,
+    patch: {
+      retouch: [
+        spot("heal", 0.45, 0.5, 0.15, { sx: 0.2, sy: 0.3, feather: 60 }),
+        spot("clone", 0.55, 0.55, 0.12, { sx: 0.8, sy: 0.25, opacity: 70 }),
+        spot("remove", 0.5, 0.45, 0.07, { feather: 0 }),
+        spot("redEye", 0.5, 0.5, 0.2, { opacity: 50, darken: 100 }),
+      ],
+    },
+  },
+  // Spots and sources beyond the edges: clipped, and sources clamped to the image.
+  {
+    name: "retouch_edges",
+    isRaw: false,
+    retouchChanges: true,
+    patch: {
+      retouch: [
+        spot("heal", 0, 0, 0.15, { sx: 1, sy: 1 }),
+        spot("clone", 1, 0.5, 0.12, { sx: 0, sy: 0.5, feather: 100 }),
+        spot("remove", 0.5, 1, 0.1),
+        spot("heal", 0.2, 1, 0.25, { sx: 0.9, sy: 0 }),
+      ],
+    },
+  },
+  // At preview scale with the other stages: the spots are drawn on the preview itself (radius
+  // relative to it), and Dehaze measures the atmosphere on the original source.
+  {
+    name: "retouch_preview",
+    isRaw: true,
+    rawDefaults: true,
+    retouchChanges: true,
+    fullSize: [WIDTH * 2, HEIGHT * 2],
+    patch: {
+      light: { exposure: 0.3, contrast: 20 },
+      effects: { dehaze: 40, clarity: 30 },
+      crop: { ...crop(0.05, 0.1, 0.95, 0.9), angle: 6 },
+      retouch: [
+        spot("heal", 0.3, 0.3, 0.1, { sx: 0.6, sy: 0.7 }),
+        spot("remove", 0.65, 0.55, 0.09),
+        spot("clone", 0.85, 0.2, 0.06, { sx: 0.15, sy: 0.85 }),
+      ],
+    },
+  },
+
+  // Background replacement behind the subject's AI selection, after every other stage.
+  { name: "background_remove", isRaw: false, aiPlanes: ["subject"], patch: { background: { mode: "remove" } } },
+  { name: "background_color", isRaw: false, aiPlanes: ["subject"], patch: { background: { mode: "color", color: "#3366cc" } } },
+  { name: "background_blur", isRaw: false, aiPlanes: ["subject"], patch: { background: { mode: "blur", blur: 60 }, light: { exposure: 0.4 } } },
+  // The coverage follows crop and rotation (sampled at the source position, like masks).
+  {
+    name: "background_blur_crop_rotate",
+    isRaw: true,
+    aiPlanes: ["subject"],
+    patch: {
+      background: { mode: "blur", blur: 100 },
+      crop: { ...crop(0.1, 0.05, 0.9, 0.85), angle: 12 },
+      geometry: { horizontal: -15 },
+      effects: { vignette: { amount: -40 }, grain: { amount: 30 } },
+    },
+  },
+  {
+    name: "background_remove_crop_preview",
+    isRaw: false,
+    aiPlanes: ["subject"],
+    fullSize: [WIDTH * 2, HEIGHT * 2],
+    patch: { background: { mode: "remove" }, crop: { ...crop(0.15, 0, 1, 0.8), angle: -7 }, detail: { sharpening: { amount: 60 } } },
+  },
+  {
+    name: "background_color_preview",
+    isRaw: true,
+    rawDefaults: true,
+    aiPlanes: ["subject", "sky"],
+    fullSize: [WIDTH * 2, HEIGHT * 2],
+    patch: {
+      background: { mode: "color", color: "#F0E0D0" },
+      masks: [mask([ai("sky")], { exposure: -1 })],
+      creative: { glow: { amount: 50, threshold: 40, size: 60 } },
+      retouch: [spot("heal", 0.4, 0.5, 0.1, { sx: 0.7, sy: 0.3 })],
+    },
+  },
+  // Without the subject's plane the background is kept (and reported).
+  { name: "background_missing_plane", isRaw: false, unsupported: ["background.mode"], patch: { background: { mode: "blur" }, light: { exposure: 0.8 } } },
 ];
+
+/** A retouch spot with the web app's defaults for its kind. */
+function spot(kind: SpotKind, x: number, y: number, radius: number, extra: Partial<RetouchSpot> = {}): RetouchSpot {
+  return { ...newSpot(kind, `spot-${++componentCount}`, x, y, radius), ...extra };
+}
 
 /** A mask with unique component ids (the web app's brush cache is keyed by component id). */
 function mask(components: MaskComponent[], adjust: Partial<LocalAdjustments>, extra: Partial<Mask> = {}): Mask {
@@ -625,16 +730,31 @@ function planeValues(plane: Plane): number[] {
 const FILTER_WIDTH = 130;
 const FILTER_HEIGHT = 100;
 
-function filterImage(source: FloatImage): FloatImage {
-  const img = createImage(FILTER_WIDTH, FILTER_HEIGHT);
-  for (let y = 0; y < FILTER_HEIGHT; y++) {
-    for (let x = 0; x < FILTER_WIDTH; x++) {
+function shuffledImage(source: FloatImage, width: number, height: number): FloatImage {
+  const img = createImage(width, height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
       const sx = (x * 5 + y) % WIDTH;
       const sy = (y * 7) % HEIGHT;
-      img.data.set(source.data.subarray((sy * WIDTH + sx) * 4, (sy * WIDTH + sx) * 4 + 4), (y * FILTER_WIDTH + x) * 4);
+      img.data.set(source.data.subarray((sy * WIDTH + sx) * 4, (sy * WIDTH + sx) * 4 + 4), (y * width + x) * 4);
     }
   }
   return img;
+}
+
+function filterImage(source: FloatImage): FloatImage {
+  return shuffledImage(source, FILTER_WIDTH, FILTER_HEIGHT);
+}
+
+/** Synthetic subject coverage per pixel of the filter image: a soft disc, 0 … 1. */
+function filterCoverage(): Plane {
+  const plane = createPlane(FILTER_WIDTH, FILTER_HEIGHT);
+  for (let y = 0; y < FILTER_HEIGHT; y++) {
+    for (let x = 0; x < FILTER_WIDTH; x++) {
+      plane.data[y * FILTER_WIDTH + x] = Math.min(1, Math.max(0, 2 - Math.hypot(x - 60, y - 45) / 20));
+    }
+  }
+  return plane;
 }
 
 /** The blur building blocks on their own: blurred luma, dark channel, atmosphere, stats proxy. */
@@ -656,6 +776,13 @@ function filterGolden(source: FloatImage) {
     const samples = [[0, 0], [7, 3], [64, 50], [129, 99], [33, 81]].map(([x, y]) => [x, y, ...sampleLight(buffer, x, y)]);
     return { spread, sigma, threshold, factor: buffer.factor, width: buffer.image.width, height: buffer.image.height, rgb: compact(buffer.image.data), samples };
   });
+  // Background estimates (RGB × weight and weight) at reduced resolution (factors 2 and 4).
+  const coverage = filterCoverage();
+  const backgrounds = [12, 30].map((sigma) => {
+    const buffer = backgroundBuffer(img, coverage, sigma);
+    const samples = [[0, 0], [7, 3], [64, 50], [129, 99], [33, 81]].map(([x, y]) => [x, y, ...sampleBuffer(buffer, x, y)]);
+    return { sigma, factor: buffer.factor, width: buffer.image.width, height: buffer.image.height, rgba: planeValues(buffer.image), samples };
+  });
   return {
     width: FILTER_WIDTH,
     height: FILTER_HEIGHT,
@@ -664,7 +791,71 @@ function filterGolden(source: FloatImage) {
     atmosphere: { matrix, result: estimateAtmosphere(img, matrix) },
     proxy: { maxSize: 64, width: proxy.width, height: proxy.height, rgb: compact(proxy.data) },
     lightBuffers: lights,
+    coverage: planeValues(coverage),
+    backgroundBuffers: backgrounds,
   };
+}
+
+/**
+ * Retouching on its own, on larger images made like the filter image with a brightness ramp
+ * across (see retouchImage): every path of the content-aware fill (a pyramid of levels, a grid
+ * coarser than the image, one or two finer grids for photos beyond REFERENCE_SIZE), spots at the
+ * edges, and the other kinds overlapping. The golden data holds the pixels of each spot's rectangle.
+ */
+const RETOUCH_CASES: Array<{ name: string; width: number; height: number; spots: RetouchSpot[] }> = [
+  { name: "remove_pyramid", width: 300, height: 200, spots: [spot("remove", 0.4, 0.5, 0.1)] },
+  { name: "remove_coarse_grid", width: 300, height: 200, spots: [spot("remove", 0.55, 0.45, 0.2, { feather: 40 })] },
+  { name: "remove_finer_grid", width: 1600, height: 120, spots: [spot("remove", 0.3, 0.5, 0.0125)] },
+  { name: "remove_two_finer_grids", width: 4096, height: 100, spots: [spot("remove", 0.6, 0.4, 12 / 4096)] },
+  {
+    name: "remove_at_edges",
+    width: 300,
+    height: 200,
+    spots: [spot("remove", 0.02, 0.97, 0.05), spot("remove", 1, 0.3, 0.04, { opacity: 60 }), spot("remove", 0.5, 0, 0.03)],
+  },
+  {
+    name: "heal_clone_red_eye",
+    width: 300,
+    height: 200,
+    spots: [
+      spot("heal", 0.3, 0.4, 0.08, { sx: 0.6, sy: 0.7 }),
+      spot("clone", 0.35, 0.45, 0.06, { sx: 0.9, sy: 0.1 }),
+      spot("remove", 0.32, 0.38, 0.03),
+      spot("redEye", 0.33, 0.42, 0.1, { darken: 30 }),
+      spot("heal", 0.99, 0.01, 0.1, { sx: 0, sy: 1, feather: 0, opacity: 80 }),
+    ],
+  },
+];
+
+function retouchImage(source: FloatImage, width: number, height: number): FloatImage {
+  const img = shuffledImage(source, width, height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      for (let c = 0; c < 3; c++) img.data[(y * width + x) * 4 + c] *= 0.6 + (0.4 * x) / width;
+    }
+  }
+  return img;
+}
+
+function retouchGolden(source: FloatImage) {
+  return RETOUCH_CASES.map(({ name, width, height, spots }) => {
+    const img = retouchImage(source, width, height);
+    const out = applyRetouch(img, spots);
+    assertChanged(name, img, out);
+    // The pixels each spot writes to (the rest is the original).
+    const regions = spots.map((s) => {
+      const { x0, y0, x1, y1 } = spotRect(s, width, height);
+      const region = createImage(x1 - x0, y1 - y0);
+      for (let y = y0; y < y1; y++) region.data.set(out.data.subarray((y * width + x0) * 4, (y * width + x1) * 4), (y - y0) * region.width * 4);
+      return { x0, y0, x1, y1, rgb: compact(region.data) };
+    });
+    return { name, width, height, spots, regions };
+  });
+}
+
+/** Throws unless the retouched image differs from the original. */
+function assertChanged(name: string, before: FloatImage, after: FloatImage) {
+  if (before.data.every((v, i) => v === after.data[i])) throw new Error(`${name}: the retouch spots change nothing`);
 }
 
 test("write golden data", () => {
@@ -673,19 +864,23 @@ test("write golden data", () => {
   // Develop measures every photo once (Auto white balance, auto CA) and passes the results along.
   const analyses = new Map<FloatImage, ReturnType<typeof analyzeImage>>();
   const analysis = (img: FloatImage) => analyses.get(img) ?? analyses.set(img, analyzeImage(img)).get(img)!;
-  const cases = CASES.map(({ name, image, isRaw, patch, rawDefaults, fullSize, overlayMaskId, aiPlanes = [], unsupported = [] }) => {
+  const cases = CASES.map(({ name, image, isRaw, patch, rawDefaults, fullSize, overlayMaskId, aiPlanes = [], unsupported = [], retouchChanges }) => {
     const settings: DevelopSettings = mergeSettings(rawDefaults ? defaultSettingsFor(true) : defaultSettings(), patch);
     const input = image ? IMAGES[image] : source;
     const [fullWidth, fullHeight] = fullSize ?? [input.width, input.height];
     const ai: AiPlaneLookup = (target) => (aiPlanes.includes(target as keyof typeof AI_PLANES) ? { plane: AI_PLANES[target as keyof typeof AI_PLANES], version: target } : null);
     const { whiteBalance: autoWhiteBalance, lateralCa: autoCa } = analysis(input);
     const params = buildRenderParams(settings, { isRaw, srcWidth: input.width, srcHeight: input.height, fullWidth, fullHeight, overlayMaskId, ai, autoWhiteBalance, autoCa });
-    const encoded = renderCpu({ source: input, params });
+    // As Develop and the export do: image statistics come from the original (un-retouched) source.
+    const encoded = renderCpu({ source: input, params, proxy: downscaleImage(input, STATS_PROXY_SIZE) });
+    if (retouchChanges) assertChanged(name, input, applyRetouch(input, params.retouch));
     const srgb = outputTransform(encoded, toSrgb);
     const rgb = (img: FloatImage) => compact(img.data);
     const { width, height } = encoded;
     const planes = Object.fromEntries(aiPlanes.map((t) => [t, { width: AI_PLANES[t].width, height: AI_PLANES[t].height, data: planeValues(AI_PLANES[t]) }]));
-    return { name, image, isRaw, fullWidth, fullHeight, overlayMaskId, aiPlanes: planes, unsupported, settings, width, height, encoded: rgb(encoded), srgb: rgb(srgb) };
+    // Straight alpha where the background is removed (every other render is opaque).
+    const alpha = params.bgMode === BACKGROUND_MODE_IDS.remove ? Array.from(encoded.data.filter((_, i) => i % 4 === 3), (v) => Number(v.toPrecision(9))) : undefined;
+    return { name, image, isRaw, fullWidth, fullHeight, overlayMaskId, aiPlanes: planes, unsupported, settings, width, height, encoded: rgb(encoded), srgb: rgb(srgb), alpha };
   });
   // The measurements on their own, for every input image.
   const inputs: Array<[string, FloatImage]> = [["photo", source], ...Object.entries(IMAGES)];
@@ -699,6 +894,7 @@ test("write golden data", () => {
     cases,
     auto,
     filters: filterGolden(source),
+    retouch: retouchGolden(source),
   };
   const path = fileURLToPath(new URL("../crates/pe-develop/tests/golden/develop.json", import.meta.url));
   writeFileSync(path, JSON.stringify(out));

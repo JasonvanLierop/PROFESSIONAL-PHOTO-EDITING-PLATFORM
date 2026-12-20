@@ -5,14 +5,16 @@
 use std::time::Instant;
 
 use crate::color::ColorSpace;
-use crate::cpu::render_cpu;
+use crate::cpu::render_retouched;
 use crate::gpu::{GpuError, GpuRenderer};
 use crate::masks::MaskPlane;
 use crate::params::{build_render_params, RenderContext};
+use crate::retouch::{RetouchPatcher, RetouchSpot};
 use crate::settings::DevelopSettings;
 use crate::LinearImage;
 
-/// A developed frame: RGBA8, sRGB, row-major, 4 bytes per pixel.
+/// A developed frame: RGBA8, sRGB, row-major, 4 bytes per pixel. Alpha is 255 except where the
+/// background is removed (straight alpha).
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub width: u32,
@@ -48,6 +50,23 @@ struct Source {
     context: RenderContext,
     /// False until the image is on the GPU, and when it cannot go there (then the CPU renders).
     on_gpu: bool,
+    /// CPU renders with retouch spots: the image with the spots drawn, kept up to date patch by
+    /// patch (the GPU renderer keeps its own).
+    retouched: Option<(LinearImage, RetouchPatcher)>,
+}
+
+/// `original` with `spots` drawn, in `copy`: only the patches around spots that changed since the
+/// last call are drawn again. Without spots, the original itself.
+fn retouched<'a>(original: &'a LinearImage, copy: &'a mut Option<(LinearImage, RetouchPatcher)>, spots: &[RetouchSpot]) -> &'a LinearImage {
+    if spots.is_empty() {
+        *copy = None;
+        return original;
+    }
+    let (image, patcher) = copy.get_or_insert_with(|| (original.clone(), RetouchPatcher::default()));
+    for patch in patcher.update(original, spots) {
+        patch.write_into(image);
+    }
+    image
 }
 
 pub struct PreviewRenderer {
@@ -78,7 +97,7 @@ impl PreviewRenderer {
     /// Replaces the source image. `context` describes it (RAW or not, original size).
     pub fn set_source(&mut self, image: LinearImage, context: RenderContext) {
         self.gpu_problem = None;
-        self.source = Some(Source { image, context, on_gpu: false });
+        self.source = Some(Source { image, context, on_gpu: false, retouched: None });
     }
 
     /// Supplies (or replaces) the AI selection plane of `target` (`subject`, `sky`, …) for the
@@ -113,7 +132,6 @@ impl PreviewRenderer {
         self.prepare();
         let source = self.source.as_mut().ok_or(PreviewError::NoSource)?;
         source.context.auto.measure_for(settings, &source.image);
-        let source = &*source;
         let params = build_render_params(settings, &source.context);
         if let (true, Some(Ok(gpu))) = (source.on_gpu, self.gpu.as_mut()) {
             let out = gpu.render(&params, ColorSpace::Srgb, false).map_err(PreviewError::Gpu)?;
@@ -127,10 +145,12 @@ impl PreviewRenderer {
             });
         }
         let t = Instant::now();
-        let out = render_cpu(&source.image, &params, ColorSpace::Srgb);
+        let drawn = retouched(&source.image, &mut source.retouched, &params.retouch);
+        let out = render_retouched(&source.image, drawn, &params, ColorSpace::Srgb);
         let compute_ms = t.elapsed().as_secs_f64() * 1e3;
         let to8 = |v: f32| (v * 255.0).round() as u8;
-        let rgba = out.output.chunks_exact(3).flat_map(|p| [to8(p[0]), to8(p[1]), to8(p[2]), 255]).collect();
+        let alpha = |i: usize| out.alpha.as_ref().map_or(255, |a| to8(a[i]));
+        let rgba = out.output.chunks_exact(3).enumerate().flat_map(|(i, p)| [to8(p[0]), to8(p[1]), to8(p[2]), alpha(i)]).collect();
         Ok(Frame { width: out.width, height: out.height, rgba, total_ms: start.elapsed().as_secs_f64() * 1e3, compute_ms, readback_ms: 0.0 })
     }
 
@@ -201,6 +221,47 @@ mod tests {
         assert_eq!(without.rgba, r.render(&DevelopSettings::default()).unwrap().rgba);
         r.set_ai_plane("sky", plane()).unwrap();
         assert!(r.render(&s).unwrap().rgba[0] > without.rgba[0]);
+    }
+
+    #[test]
+    fn retouches_patch_by_patch_and_removes_the_background() {
+        use crate::cpu::render_cpu;
+        use crate::settings::BackgroundMode;
+        let (w, h) = (40, 30);
+        let data = (0..w * h).flat_map(|i| [0.1 + 0.6 * (i % w) as f32 / w as f32, 0.3, 0.2, 1.0]).collect();
+        let image = LinearImage { width: w, height: h, data };
+        let mut r = PreviewRenderer::cpu_only();
+        r.set_source(image.clone(), RenderContext::new(false, w, h));
+        let mut ctx = RenderContext::new(false, w, h);
+        let with_spot_at = |x: f64| {
+            let spots = serde_json::json!([{ "kind": "clone", "x": x, "y": 0.5, "radius": 0.1, "sx": 0.8, "sy": 0.5 }]);
+            let mut s = DevelopSettings { retouch: serde_json::from_value(spots).unwrap(), ..DevelopSettings::default() };
+            s.background.mode = BackgroundMode::Remove;
+            s
+        };
+        let assert_like_render_cpu = |frame: Frame, s: &DevelopSettings, ctx: &RenderContext| {
+            let out = render_cpu(&image, &build_render_params(s, ctx), ColorSpace::Srgb);
+            let alpha = |i: usize| out.alpha.as_ref().map_or(1.0, |a| a[i]);
+            let expected: Vec<u8> = out.output.chunks_exact(3).enumerate().flat_map(|(i, p)| [p[0], p[1], p[2], alpha(i)].map(|v| (v * 255.0).round() as u8)).collect();
+            assert_eq!(frame.rgba, expected);
+            frame
+        };
+
+        // Until the subject plane is supplied, the background stays.
+        let s = with_spot_at(0.2);
+        let frame = assert_like_render_cpu(r.render(&s).unwrap(), &s, &ctx);
+        assert!(frame.rgba.chunks_exact(4).all(|p| p[3] == 255));
+        let plane = || MaskPlane::new(2, 1, vec![1.0, 0.0]).unwrap();
+        r.set_ai_plane("subject", plane()).unwrap();
+        ctx.ai_planes.insert("subject", std::sync::Arc::new(plane()));
+        let frame = assert_like_render_cpu(r.render(&s).unwrap(), &s, &ctx);
+        assert_eq!((frame.rgba[3], frame.rgba[frame.rgba.len() - 1]), (255, 0));
+
+        // A moved spot is drawn again from the original pixels, and without spots the original is back.
+        let moved = with_spot_at(0.4);
+        let retouched = assert_like_render_cpu(r.render(&moved).unwrap(), &moved, &ctx);
+        let none = DevelopSettings { retouch: Vec::new(), ..moved };
+        assert_ne!(assert_like_render_cpu(r.render(&none).unwrap(), &none, &ctx).rgba, retouched.rgba);
     }
 
     #[test]

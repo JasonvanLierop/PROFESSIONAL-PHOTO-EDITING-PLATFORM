@@ -1,13 +1,15 @@
 //! CPU reference renderer: the specification the GPU renderer must match. Port of
-//! `src/modules/develop/pipeline/cpuRenderer.ts` and `pixelOps.ts`: geometry resampling (crop,
-//! perspective, lens corrections), linear stage (white balance, exposure, calibration), noise
-//! reduction, tone (dehaze, tone LUT), colour stage (clarity, texture, colour adjustments), masks
-//! (local adjustments), creative looks, final stage (sharpening, vignette, grain) and the output
-//! transform. See pipeline.rs for how the blur passes split the per-pixel stages.
+//! `src/modules/develop/pipeline/cpuRenderer.ts` and `pixelOps.ts`: retouching (on the source),
+//! geometry resampling (crop, perspective, lens corrections), linear stage (white balance,
+//! exposure, calibration), noise reduction, tone (dehaze, tone LUT), colour stage (clarity,
+//! texture, colour adjustments), masks (local adjustments), creative looks, final stage
+//! (sharpening, vignette, grain), background replacement and the output transform. See
+//! pipeline.rs for how the blur passes split the per-pixel stages.
 //!
 //! Like the TypeScript renderer, every stage stores its result as f32 (the TS pipeline keeps
 //! images in Float32Arrays between passes), so both give the same values.
 
+pub mod background;
 mod color_stage;
 pub mod creative;
 pub mod dehaze;
@@ -22,11 +24,14 @@ mod point_color;
 pub use color_stage::color_stage;
 pub use final_stage::final_stage;
 
+use crate::background::Replacement;
 use crate::color::{conversion_matrix, decode, encode, ColorSpace, Mat3, Vec3};
 use crate::params::RenderParams;
 use crate::pipeline::{Segment, Stage};
+use crate::retouch::apply_retouch;
 use crate::tone_lut::{sample_lut, MASTER_DOMAIN};
 use crate::{f32r, LinearImage};
+use background::{background_stage, BackgroundBuffers};
 use creative::{creative_stage, light_buffers, LightBuffers};
 use dehaze::{dark_channel, dehaze, estimate_atmosphere, stats_proxy, NO_ATMOSPHERE, STATS_PROXY_SIZE};
 use filters::{blurred_luma, ReducedPlane};
@@ -124,6 +129,9 @@ struct BlurPlanes {
     mask_clarity: Option<ReducedPlane>,
     /// Light buffers of the creative looks, made from the image that leaves the masks stage.
     light: LightBuffers,
+    /// Subject coverage and background estimates, made from the image that leaves the final
+    /// stage.
+    background: Option<BackgroundBuffers>,
 }
 
 /// Value of an optional plane at pixel (x, y); 0 when the pass is off (the stage ignores it).
@@ -157,6 +165,9 @@ fn render_segment_pixel(input: [f64; 3], segment: Segment, x: u32, y: u32, p: &R
         };
         c = final_stage(c, plane_at(&planes.sharpen, x, y), edge, x, y, p).map(f32r);
     }
+    if let (true, Some(bg), Some(buffers)) = (segment.contains(Stage::Background), &p.background, &planes.background) {
+        c = background_stage(c, x, y, buffers, bg).map(f32r);
+    }
     c.map(|v| v as f32)
 }
 
@@ -167,21 +178,32 @@ pub struct CpuOutput {
     pub height: u32,
     pub encoded: Vec<f32>,
     pub output: Vec<f32>,
+    /// Straight alpha per pixel where the background is removed; None when the image is opaque.
+    pub alpha: Option<Vec<f32>>,
 }
 
 /// Renders the supported pipeline on the CPU, on all available cores. `p` must have been built
 /// for the size of `src`; the output has the crop's size (`p.output_size()`).
 pub fn render_cpu(src: &LinearImage, p: &RenderParams, output_space: ColorSpace) -> CpuOutput {
+    render_retouched(src, &apply_retouch(src, &p.retouch), p, output_space)
+}
+
+/// Like [`render_cpu`], for a source whose retouch spots are already drawn (`retouched`, which a
+/// [`RetouchPatcher`](crate::retouch::RetouchPatcher) keeps up to date). Image statistics (the
+/// Dehaze atmosphere) come from the `original`, as in the web app.
+pub fn render_retouched(original: &LinearImage, retouched: &LinearImage, p: &RenderParams, output_space: ColorSpace) -> CpuOutput {
+    let src = retouched;
     p.assert_source_size(src.width, src.height);
     let (w, h) = p.output_size();
     let mut planes = BlurPlanes {
-        atmosphere: if p.dehaze != 0.0 { estimate_atmosphere(&stats_proxy(src, STATS_PROXY_SIZE), &p.linear_matrix) } else { NO_ATMOSPHERE },
+        atmosphere: if p.dehaze != 0.0 { estimate_atmosphere(&stats_proxy(original, STATS_PROXY_SIZE), &p.linear_matrix) } else { NO_ATMOSPHERE },
         dark: None,
         clarity: None,
         texture: None,
         sharpen: None,
         mask_clarity: None,
         light: LightBuffers::default(),
+        background: None,
     };
     let to_output = conversion_matrix(ColorSpace::Rec2020, output_space);
     let segments = p.segments();
@@ -208,6 +230,7 @@ pub fn render_cpu(src: &LinearImage, p: &RenderParams, output_space: ColorSpace)
                 Stage::Masks => planes.mask_clarity = Some(blurred_luma(img, p.clarity_sigma)),
                 Stage::Creative => planes.light = light_buffers(img, &p.creative),
                 Stage::Final => planes.sharpen = Some(blurred_luma(img, p.sharpen_sigma)),
+                Stage::Background => planes.background = p.background.as_ref().map(|bg| BackgroundBuffers::new(img, &p.geometry, bg)),
             }
         }
         let input = |x: u32, y: u32| match &image {
@@ -223,7 +246,9 @@ pub fn render_cpu(src: &LinearImage, p: &RenderParams, output_space: ColorSpace)
                 let e = render_segment_pixel(input(x, y), segment, x, y, p, &planes);
                 (e, output_stage(e.map(|v| v as f64), &to_output).map(|v| v as f32))
             });
-            return CpuOutput { width: w, height: h, encoded, output };
+            let removed = p.background.as_ref().is_some_and(|bg| bg.replacement == Replacement::Remove);
+            let alpha = planes.background.as_ref().filter(|_| removed).map(BackgroundBuffers::alpha);
+            return CpuOutput { width: w, height: h, encoded, output, alpha };
         }
     }
     unreachable!("a render has at least one segment")

@@ -5,7 +5,7 @@
 use crate::color::{decode, encode, luma, smoothstep, Vec3};
 use crate::masks::{CombineMode, ComponentKind, ComponentParams, LocalParams, MaskParams, OVERLAY_COLOR, OVERLAY_STRENGTH};
 use crate::params::RenderParams;
-use crate::js_hypot;
+use crate::js_math::js_hypot;
 
 /// Normalised colour (chroma relative to brightness) used by colour-range masks.
 fn chroma(c: Vec3) -> Vec3 {
