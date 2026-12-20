@@ -66,14 +66,14 @@ export interface NativeEngine {
   decode(bytes: Uint8Array, options: NativeOpenOptions): Promise<{ image: FloatImage; photo: NativePhoto }>;
   /**
    * Develops a photo decoded with `keepForPreview`, from a copy box-downscaled by the whole
-   * factor `downscale` (1 = the decoded size). Settings the engine cannot do yet (retouch, AI
-   * masks, …) are named instead: the caller renders those itself, so no setting is dropped.
+   * factor `downscale` (1 = the decoded size). Settings the engine cannot do yet (AI masks,
+   * background replacement: their AI planes stay in the page) are named instead: the caller renders those itself, so no setting is dropped.
    */
   render(photo: NativePhoto, settings: DevelopSettings, downscale: number): Promise<NativeRender>;
   /**
    * Exports a photo in Rust: decoded at `options.maxSize`, developed and encoded there, so only
    * the finished file crosses the IPC. Resolves to null when the engine cannot do every setting
-   * yet (watermark, AI masks, retouch, …): the caller then exports in the browser, so no setting
+   * yet (watermark, AI masks, background replacement): the caller then exports in the browser, so no setting
    * is dropped. Leaves the open photo as it is.
    */
   exportPhoto(bytes: Uint8Array, options: NativeOpenOptions, request: NativeExportRequest): Promise<Uint8Array<ArrayBuffer> | null>;

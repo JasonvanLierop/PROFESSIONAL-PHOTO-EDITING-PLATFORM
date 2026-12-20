@@ -99,7 +99,7 @@ of RAW photos (`src/components/develop/nativePreview.ts`, below), and into `expo
   preview size). The **Rust** button in the viewport's status bar (app only, remembered) switches
   back to WebGL.
 - **WebGL takes over by itself**, frame by frame, when `render_preview` names settings it cannot do
-  yet (retouch, background, AI masks: the check `prepare_export` uses, so no setting is dropped) or
+  yet (AI masks and background replacement, whose AI planes stay in the page: the check `prepare_export` uses, so no setting is dropped) or
   fails, and for what needs the browser's renderer: a mask overlay (the colour pickers read the
   photo without it at once), the before side of the split view, zoom beyond the preview's
   resolution (the full-resolution window) and non-RAW photos (decoded in the browser). Known
@@ -117,7 +117,7 @@ of RAW photos (`src/components/develop/nativePreview.ts`, below), and into `expo
   page saves it as before (download or folder). It runs outside the window's session, so the open
   photo stays as it is. Auto white balance and auto CA are measured on the photo as decoded,
   before it is downscaled, as Develop measures its decode. Settings it cannot do yet (watermark,
-  AI masks, retouch, background) are named by `prepare_export` before the photo is sent, and the
+  AI masks, background replacement) are named by `prepare_export` before the photo is sent, and the
   page then exports in the browser: no setting is dropped. Non-RAW photos keep the
   browser export, as they keep the browser decoder. Known difference: Dehaze measures its haze
   from the export's source instead of Develop's preview (the browser export decodes a second time

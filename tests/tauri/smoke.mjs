@@ -149,7 +149,7 @@ async function checkRustEngine() {
     const info = await invoke('engine_info');
     const half = await invoke('render_preview', { photo: photo.id, settings, downscale: 2 });
     const header = (buffer) => [new DataView(buffer).getUint32(0, true), new DataView(buffer).getUint32(4, true)];
-    const unsupported = await invoke('render_preview', { photo: photo.id, settings: { retouch: [{ kind: 'heal' }] }, downscale: 1 });
+    const unsupported = await invoke('render_preview', { photo: photo.id, settings: { background: { mode: 'blur' } }, downscale: 1 });
     const notAllowed = await invoke('plugin:window|close').then(() => 'allowed', (e) => String(e));
     // The same RAW as Android sends it (src/lib/nativeEngine.ts): base64 chunks of 4 MiB, then
     // open_photo without a body; timed against the raw body, alternately, both decoders warm.
@@ -202,7 +202,7 @@ async function checkRustEngine() {
   check("linear preview arrives as raw u16 RGB bytes", direct.pixelBytes, photo.previewWidth * photo.previewHeight * 6);
   check("rendered frame arrives as raw RGBA8 bytes after its size", `${direct.frameSize.join("×")} ${direct.frameBytes}`, `${photo.previewWidth}×${photo.previewHeight} ${12 + photo.previewWidth * photo.previewHeight * 4}`);
   check("render_preview renders downscaled frames", direct.halfSize.join("×"), `${Math.ceil(photo.previewWidth / 2)}×${Math.ceil(photo.previewHeight / 2)}`);
-  check("render_preview names the settings Rust cannot do yet", direct.unsupported, (u) => Array.isArray(u) && u.join() === "retouch");
+  check("render_preview names the settings Rust cannot do yet", direct.unsupported, (u) => Array.isArray(u) && u.join() === "background.mode");
   check("other commands are not allowed", direct.notAllowed, (e) => /not allowed/i.test(e));
   check("open_photo takes bytes, not paths", direct.badRequest, (e) => /expects the photo's bytes/.test(e));
   const { upload } = direct;
@@ -235,8 +235,8 @@ async function checkRustEngine() {
 
 /**
  * Develop's preview in Rust: a drag of the Exposure slider is rendered by the engine (the frame on
- * screen changes, the WebGL canvas draws nothing), and a heal spot, which Rust cannot do yet, is
- * rendered by WebGL instead.
+ * screen changes, the WebGL canvas draws nothing), a heal spot is rendered by Rust too, and the
+ * Rust switch in the status bar hands the preview to WebGL and back.
  */
 async function checkNativePreview() {
   const engine = "return document.querySelector('[data-testid=viewport]').dataset.previewEngine";
@@ -276,22 +276,30 @@ async function checkNativePreview() {
   check("the frame on screen changed", drag.changed, (f) => f > 0.5);
   check("WebGL draws nothing while Rust renders", drag.webglDraws, 0);
 
-  // A heal spot: Rust cannot do retouch yet, so WebGL renders the frame; without it Rust again.
+  // A heal spot is rendered by Rust as well (pe-develop's retouch, T26).
   await run(`
     if (!document.querySelector('[data-testid=spot-tool]')) document.querySelector('[data-testid=healing-section] button[aria-expanded]').click();
     return true;`);
   await waitFor("the Healing section", "return !!document.querySelector('[data-testid=spot-tool]')");
   await run("document.querySelector('[data-testid=spot-tool]').click(); return true");
   await waitFor("the spot tool", "return !!document.querySelector('[data-testid=retouch-overlay]')");
+  const rendersBefore = await run("return performance.getEntriesByName('nativeEngine.render').length");
   await run(`
     const overlay = document.querySelector('[data-testid=retouch-overlay]');
     const r = overlay.getBoundingClientRect();
     overlay.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 1, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }));
     return true;`);
-  await waitFor("WebGL to render the heal spot", `${engine} === 'browser'`);
-  check("a setting Rust cannot do is rendered by WebGL", await run("return !document.querySelector('[data-testid=develop-canvas]').classList.contains('invisible')"), true);
+  await waitFor("Rust to render the heal spot", `return performance.getEntriesByName('nativeEngine.render').length > ${rendersBefore}`);
+  await new Promise((resolve) => setTimeout(resolve, 1500)); // a fallback would switch the engine meanwhile
+  check("a heal spot is rendered by Rust", await run(engine), "native");
   await run("document.querySelector('[data-testid=clear-spots]').click(); document.querySelector('[data-testid=spot-tool]').click(); return true");
-  await waitFor("Rust to render again without the spot", `${engine} === 'native'`);
+
+  // The Rust switch hands the preview to WebGL, and back.
+  await run("document.querySelector('[data-testid=native-preview-toggle]').click(); return true");
+  await waitFor("WebGL to render with the Rust switch off", `${engine} === 'browser'`);
+  check("with the Rust switch off WebGL renders", await run("return !document.querySelector('[data-testid=develop-canvas]').classList.contains('invisible')"), true);
+  await run("document.querySelector('[data-testid=native-preview-toggle]').click(); return true");
+  await waitFor("Rust to render again with the switch on", `${engine} === 'native'`);
 }
 
 /** Closes the open dialog with its Done button. */
