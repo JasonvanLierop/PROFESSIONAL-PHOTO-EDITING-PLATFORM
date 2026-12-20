@@ -113,8 +113,9 @@ These are built and tested with local stand-ins, and activated by environment va
 
 - `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` — cloud accounts and sync.
 - `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, price IDs — subscriptions.
-- `ANTHROPIC_API_KEY` (or other provider keys) — optional cloud AI (editing suggestions).
-  Generative fill requires a generative image provider key.
+- Cloud AI needs no server key: each user enters their own Anthropic API key in the app (kept on
+  the device, never synced) and agrees to what is sent before anything is sent.
+  Generative fill would need an image-generation provider; it is not built (see TODO, Phase 7).
 
 ## 6. Licensing notes
 

@@ -27,10 +27,10 @@ export function Section({
   const [open, toggle, pinned] = useSection(id, useContext(SectionScope));
   return (
     <section className="border-b border-line" data-testid={testId} data-section={id}>
-      <div className="flex h-8 items-center gap-1 pl-2 pr-1">
+      <div className="flex h-8 items-center gap-1 pl-2 pr-1 pointer-coarse:h-11">
         <button
           type="button"
-          className="flex flex-1 items-center gap-1.5 text-left text-xs font-semibold uppercase tracking-wider text-dim hover:text-text disabled:hover:text-dim"
+          className="flex flex-1 items-center gap-1.5 self-stretch text-left text-xs font-semibold uppercase tracking-wider text-dim hover:text-text disabled:hover:text-dim"
           onClick={toggle}
           aria-expanded={open}
           disabled={pinned}

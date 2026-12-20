@@ -104,7 +104,26 @@ body {
     outline-offset: 2px;
   }
 }
+/*
+ * Touch screens: text a phone can read and controls a finger can hit. Components add their own
+ * pointer-coarse: sizes on top of this larger rem. Text fields use 16 px because iOS Safari zooms the
+ * whole page into any field with smaller text when it is focused.
+ */
 @media (pointer: coarse) {
+  html {
+    font-size: 16px;
+  }
+  body {
+    font-size: 14px;
+  }
+  input:not([type="range"], [type="checkbox"], [type="radio"], [type="color"], [type="file"]),
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+  .input {
+    height: 40px;
+  }
   input[type="range"].pro-slider {
     height: 32px;
   }

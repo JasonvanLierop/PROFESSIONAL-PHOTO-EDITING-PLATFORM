@@ -40,10 +40,18 @@ export function runInWorker<Request, Response>(
 export class WorkerChannel<Request, Response> {
   private worker: Worker | null = null;
   private queue: Promise<unknown> = Promise.resolve();
+  /** Requests sent or queued and not yet settled. */
+  private pending = 0;
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
 
+  /**
+   * @param idleMs when set, the worker is stopped once it has had no request for this long, so
+   *   what it loaded (models, WebAssembly memory) is given back; the next request starts a new one.
+   */
   constructor(
     private readonly create: () => Worker,
     private readonly fallback: (request: Request) => Response,
+    private readonly idleMs?: number,
   ) {}
 
   /**
@@ -52,13 +60,25 @@ export class WorkerChannel<Request, Response> {
    * stops the worker and rejects (the next request starts a new one).
    */
   run(request: Request, transfer: Transferable[], signal?: AbortSignal, timeoutMs?: number): Promise<Response> {
+    clearTimeout(this.idleTimer);
+    this.pending++;
     const job = this.queue.then(() => this.send(request, transfer, signal, timeoutMs));
     this.queue = job.catch(() => undefined);
+    void job.then(
+      () => this.settled(),
+      () => this.settled(),
+    );
     return job;
+  }
+
+  private settled(): void {
+    this.pending--;
+    if (this.pending === 0 && this.idleMs !== undefined) this.idleTimer = setTimeout(() => this.close(), this.idleMs);
   }
 
   /** Stops the worker (a later request starts a new one). */
   close(): void {
+    clearTimeout(this.idleTimer);
     this.worker?.terminate();
     this.worker = null;
   }

@@ -80,17 +80,32 @@ async function freeName(dir: FileSystemDirectoryHandle, name: string): Promise<s
     const candidate = n === 1 ? name : `${base}-${n}${ext}`;
     try {
       await dir.getFileHandle(candidate);
-    } catch {
-      return candidate;
+    } catch (error) {
+      const kind = (error as DOMException).name;
+      if (kind === "NotFoundError") return candidate;
+      if (kind === "TypeMismatchError") continue; // a folder of that name
+      throw error; // e.g. permission lost: reported for this photo
     }
   }
 }
 
+/**
+ * Writes one file into the folder. When writing fails (a full disk, a lost permission), the file
+ * that was started is removed again, so the folder never keeps an empty or partial file.
+ */
 async function writeToFolder(dir: FileSystemDirectoryHandle, name: string, blob: Blob): Promise<void> {
-  const handle = await dir.getFileHandle(await freeName(dir, name), { create: true });
-  const writable = await handle.createWritable();
-  await writable.write(blob);
-  await writable.close();
+  const free = await freeName(dir, name);
+  const handle = await dir.getFileHandle(free, { create: true });
+  let writable: FileSystemWritableFileStream | undefined;
+  try {
+    writable = await handle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+  } catch (error) {
+    await writable?.abort().catch(() => {});
+    await dir.removeEntry(free).catch(() => {});
+    throw error;
+  }
 }
 
 /** The stored user presets as the dialog lists them (a stored value that is not a list counts as none). */

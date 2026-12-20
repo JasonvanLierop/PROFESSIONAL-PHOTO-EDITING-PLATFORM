@@ -38,7 +38,7 @@ export function HistoryPanel() {
         <ul>
           {doc.snapshots.map((s) => (
             <li key={s.id} className="group flex items-center rounded hover:bg-panel-2">
-              <button type="button" className="flex-1 truncate px-2 py-1 text-left text-xs text-dim hover:text-text" onClick={() => void restoreSnapshot(s.id)}>
+              <button type="button" className="flex-1 truncate px-2 py-1 text-left text-xs text-dim hover:text-text pointer-coarse:py-2.5" onClick={() => void restoreSnapshot(s.id)}>
                 {s.name}
               </button>
               <span className="hidden group-hover:flex">
@@ -59,7 +59,7 @@ export function HistoryPanel() {
                   type="button"
                   aria-current={index === doc.historyIndex ? "step" : undefined}
                   onClick={() => void goToHistory(index)}
-                  className={`flex w-full items-center gap-2 rounded px-2 py-1 text-left text-xs ${
+                  className={`flex w-full items-center gap-2 rounded px-2 py-1 text-left text-xs pointer-coarse:py-2.5 ${
                     index === doc.historyIndex ? "bg-panel-3 text-text" : index > doc.historyIndex ? "text-faint hover:bg-panel-2" : "text-dim hover:bg-panel-2 hover:text-text"
                   }`}
                 >

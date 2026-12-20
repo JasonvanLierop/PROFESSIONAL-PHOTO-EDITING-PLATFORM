@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { decode, encode, luma, whiteBalanceGains } from "./color";
 import { MonotoneCurve } from "./curve";
-import { srgb8ToWorking, encodedWorkingTo8 } from "./pipeline/convert";
+import { srgb8ToWorking, encodedWorkingTo8, linear16ToWorking, linear16ToWorkingResized, resizeImage } from "./pipeline/convert";
 import { createImage, type FloatImage } from "./pipeline/image";
 import { buildRenderParams, type RenderContext } from "./pipeline/params";
 import { renderCpu } from "./pipeline/cpuRenderer";
@@ -339,5 +339,42 @@ describe("crop aspect", () => {
     const portrait = cropToAspect(full, "4:5", 6000, 4000);
     expect(((portrait.right - portrait.left) * 6000) / ((portrait.bottom - portrait.top) * 4000)).toBeCloseTo(0.8, 6);
     expect(cropToAspect(full, "original", 6000, 4000)).toMatchObject({ left: 0, right: 1, top: 0, bottom: 1 });
+  });
+});
+
+describe("memory", () => {
+  it("renders on the CPU without changing the source it was given", () => {
+    const img = testImage();
+    const before = img.data.slice();
+    const { out } = render(img, (s) => {
+      s.light.exposure = 0.5;
+    });
+    expect(out).not.toBe(img);
+    expect(img.data).toEqual(before);
+  });
+
+  it("resizes to exactly the long side asked for, keeping the average", () => {
+    const img = testImage(300, 200);
+    const small = resizeImage(img, 256);
+    expect([small.width, small.height]).toEqual([256, 171]);
+    const mean = (im: FloatImage, c: number) => {
+      let sum = 0;
+      for (let i = c; i < im.data.length; i += 4) sum += im.data[i];
+      return sum / (im.width * im.height);
+    };
+    for (const c of [0, 1, 2]) expect(mean(small, c)).toBeCloseTo(mean(img, c), 2);
+    expect(small.data[3]).toBe(1);
+    expect(resizeImage(img, 300)).toBe(img);
+  });
+
+  it("converts and resizes 16-bit data in one pass as if done in two", () => {
+    const width = 90;
+    const height = 60;
+    const data = new Uint16Array(width * height * 3);
+    for (let i = 0; i < data.length; i++) data[i] = (i * 7919) % 65536;
+    const twoPasses = resizeImage(linear16ToWorking(data, width, height, "rec2020", 3), 64);
+    const onePass = linear16ToWorkingResized(data, width, height, "rec2020", 3, 64);
+    expect([onePass.width, onePass.height]).toEqual([twoPasses.width, twoPasses.height]);
+    for (let i = 0; i < onePass.data.length; i++) expect(onePass.data[i]).toBeCloseTo(twoPasses.data[i], 5);
   });
 });

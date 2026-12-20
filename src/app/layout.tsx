@@ -13,6 +13,9 @@ export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   viewportFit: "cover",
+  // The on-screen keyboard overlays the page instead of shrinking it, so focusing a field on a touch
+  // screen cannot drop the height under the phone layout's limit and swap the layout under the field.
+  interactiveWidget: "resizes-visual",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

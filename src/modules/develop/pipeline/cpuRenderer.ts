@@ -183,8 +183,12 @@ export function estimateAtmosphere(proxy: FloatImage, linearMatrix: Mat3): Vec3 
   return [Math.max(0.05, Math.min(1, a[0])), Math.max(0.05, Math.min(1, a[1])), Math.max(0.05, Math.min(1, a[2]))];
 }
 
-function mapPixels(img: FloatImage, fn: (rgb: Vec3, x: number, y: number) => Vec3): FloatImage {
-  const out = createImage(img.width, img.height);
+/**
+ * Applies `fn` to every pixel. With `inPlace` the result overwrites `img` (fn only reads its own
+ * pixel, so that is safe) instead of filling a new image of the same size.
+ */
+function mapPixels(img: FloatImage, fn: (rgb: Vec3, x: number, y: number) => Vec3, inPlace = false): FloatImage {
+  const out = inPlace ? img : createImage(img.width, img.height);
   for (let y = 0; y < img.height; y++) {
     for (let x = 0; x < img.width; x++) {
       const i = (y * img.width + x) * 4;
@@ -237,6 +241,11 @@ export interface CpuRenderInput {
 
 /** Renders the full pipeline on the CPU. */
 export function renderCpu({ source: original, params: p, proxy }: CpuRenderInput): FloatImage {
+  // The four per-pixel stages below write into the image they read once nothing else needs it,
+  // so they share one buffer instead of allocating four (16 bytes per pixel, 384 MB each at
+  // 24 MP). Never into the caller's own source: the earlier passes hand it through unchanged
+  // when they have nothing to do.
+  const owned = (img: FloatImage) => img !== original;
   const source = applyRetouch(original, p.retouch);
   const base = geometryAndLinearPass(source, p);
   const denoised = noiseReductionPass(base, p);
@@ -245,6 +254,7 @@ export function renderCpu({ source: original, params: p, proxy }: CpuRenderInput
   const dark = p.dehaze > 0 ? darkChannel(denoised, atmosphere) : null;
   const toned = mapPixels(denoised, (rgb, x, y) =>
     toneStage(rgb, dark ? sampleDownsampled(dark.plane, dark.factor, x, y) : 0, atmosphere, p),
+    owned(denoised),
   );
 
   const clarity = p.clarity !== 0 ? blurredLuma(toned, p.claritySigma) : null;
@@ -256,11 +266,12 @@ export function renderCpu({ source: original, params: p, proxy }: CpuRenderInput
       texture ? sampleDownsampled(texture.plane, texture.factor, x, y) : 0,
       p,
     ),
+    true,
   );
 
   const masked = p.masks.length > 0 ? masksPass(colored, p, source.width, source.height) : colored;
   const buffers = creativeActive(p) ? lightBuffers(masked, p) : null;
-  const local = buffers ? mapPixels(masked, (rgb, x, y) => creativeStage(rgb, x, y, buffers, p)) : masked;
+  const local = buffers ? mapPixels(masked, (rgb, x, y) => creativeStage(rgb, x, y, buffers, p), true) : masked;
 
   const sharp = p.sharpenAmount > 0 ? blurredLuma(local, p.sharpenSigma) : null;
   const final = mapPixels(local, (rgb, x, y) =>
@@ -272,6 +283,7 @@ export function renderCpu({ source: original, params: p, proxy }: CpuRenderInput
       y,
       p,
     ),
+    true,
   );
   return p.bgMode !== 0 ? backgroundPass(final, p, source.width, source.height) : final;
 }

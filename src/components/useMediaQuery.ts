@@ -15,5 +15,8 @@ export function useMediaQuery(query: string): boolean {
   );
 }
 
-/** Phones and small tablets in portrait use the mobile layout. */
-export const MOBILE_QUERY = "(max-width: 767px)";
+/**
+ * Phones and small tablets in portrait use the mobile layout, and so does a phone turned on its
+ * side: a touch screen less than 500 px high has no room for the desktop panels.
+ */
+export const MOBILE_QUERY = "(max-width: 767px), (pointer: coarse) and (max-height: 499px)";

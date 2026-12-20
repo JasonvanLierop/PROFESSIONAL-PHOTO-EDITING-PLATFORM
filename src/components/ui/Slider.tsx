@@ -88,7 +88,7 @@ export function Slider({
           <button
             type="button"
             disabled={disabled}
-            className="min-w-10 rounded px-1 text-right text-xs tabular-nums text-dim hover:bg-panel-3 hover:text-text"
+            className="min-w-10 rounded px-1 text-right text-xs pointer-coarse:py-2 tabular-nums text-dim hover:bg-panel-3 hover:text-text"
             onClick={() => setEditing(shown)}
             aria-label={`Edit ${label} value`}
           >

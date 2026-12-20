@@ -43,4 +43,22 @@ describe("WorkerChannel", () => {
     expect(FakeWorker.terminated).toBe(1);
     expect(FakeWorker.created).toBe(2);
   });
+
+  it("stops an idle worker after idleMs, and starts a new one for the next request", async () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    FakeWorker.created = 0;
+    FakeWorker.terminated = 0;
+    FakeWorker.delays = [5, 5, 5];
+    const channel = new WorkerChannel<string, string>(() => new FakeWorker() as unknown as Worker, (r) => r, 50);
+    await expect(channel.run("a", [])).resolves.toBe("a");
+    // A request within idleMs reuses the worker.
+    await new Promise((r) => setTimeout(r, 20));
+    await expect(channel.run("b", [])).resolves.toBe("b");
+    expect(FakeWorker.terminated).toBe(0);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(FakeWorker.terminated).toBe(1);
+    await expect(channel.run("c", [])).resolves.toBe("c");
+    expect(FakeWorker.created).toBe(2);
+    channel.close();
+  });
 });

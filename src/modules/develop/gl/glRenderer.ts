@@ -113,6 +113,9 @@ export class GlRenderer {
   private retouch: RetouchPatcher | null = null;
   private lut: WebGLTexture;
   private pool = new Map<string, Target[]>();
+  /** Render count, and the count at which each pool key (size and format) was last acquired. */
+  private frame = 0;
+  private lastUsed = new Map<string, number>();
   /** Brush coverage textures by plane version (see maskOps.ComponentParams). */
   private brushes = new Map<string, WebGLTexture>();
   /** Brush versions drawn by the previous render. */
@@ -213,6 +216,7 @@ export class GlRenderer {
   render(p: RenderParams, window?: PixelRect): void {
     if (!this.source) throw new Error("No source image.");
     this.releaseAll();
+    this.trimPool();
     this.syncRetouch(p.retouch);
     const gl = this.gl;
 
@@ -647,6 +651,7 @@ export class GlRenderer {
     const gl = this.gl;
     const fmt = internalFormat ?? gl.RGBA16F;
     const key = `${width}x${height}:${fmt}`;
+    this.lastUsed.set(key, this.frame);
     const free = this.pool.get(key) ?? [];
     let target = free.pop();
     if (!target) {
@@ -675,6 +680,26 @@ export class GlRenderer {
     const list = this.pool.get(key) ?? [];
     list.push(target);
     this.pool.set(key, list);
+  }
+
+  /**
+   * Starts a new render and frees the pooled targets of every size the previous render (and
+   * what was read or presented after it) did not use. Panning a detail window or changing the
+   * crop gives each render a new size; without this every size seen would stay allocated on the
+   * GPU, which on most laptops is system memory.
+   */
+  private trimPool(): void {
+    const gl = this.gl;
+    this.frame++;
+    for (const [key, list] of this.pool) {
+      if ((this.lastUsed.get(key) ?? -1) >= this.frame - 1) continue;
+      for (const t of list) {
+        gl.deleteTexture(t.texture);
+        gl.deleteFramebuffer(t.framebuffer);
+      }
+      this.pool.delete(key);
+      this.lastUsed.delete(key);
+    }
   }
 
   private releaseAll(): void {

@@ -16,7 +16,7 @@ export default defineConfig({
     watch: { ignored: (path: string) => notWatched.some((dir) => path === dir || path.startsWith(dir + sep)) },
   },
   test: {
-    include: ["src/**/*.test.ts", "supabase/**/*.test.ts"],
+    include: ["src/**/*.test.ts", "supabase/**/*.test.ts", "scripts/**/*.test.mjs"],
     environment: "node",
   },
 });

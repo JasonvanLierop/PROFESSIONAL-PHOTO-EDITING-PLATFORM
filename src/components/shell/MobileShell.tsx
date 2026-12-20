@@ -18,6 +18,7 @@ import { IconButton } from "../ui/Button";
 import { CloudButton } from "../cloud/CloudButton";
 import { SectionScope } from "../ui/Section";
 import { AboutButton } from "./AboutButton";
+import { WorkflowRunner } from "../workflow/WorkflowRunner";
 import { exportSelection } from "./photoActions";
 import { Icon, type IconName } from "../ui/Icon";
 import type { ShellProps } from "./AppShell";
@@ -40,6 +41,7 @@ export function MobileShell({ photos, stackSizes, onOpen, onImport, onStep }: Sh
   const redo = useDevelop((s) => s.redo);
   const [sheet, setSheet] = useState<Sheet>(null);
   const filtered = useView((s) => filterActive(s.filter));
+  const catalogEmpty = useCatalog((s) => s.photos.length === 0);
   const develop = activeModule === "develop";
 
   const tabs: Array<{ id: string; icon: IconName; label: string; onClick(): void; active: boolean; disabled?: boolean }> = develop
@@ -59,7 +61,8 @@ export function MobileShell({ photos, stackSizes, onOpen, onImport, onStep }: Sh
   return (
     <SectionScope value="mobile">
       <div className="flex h-full flex-col" data-testid="mobile-shell">
-        <header className="flex h-12 shrink-0 items-center gap-1 border-b border-line bg-panel px-2 pt-[env(safe-area-inset-top)]">
+        {/* The bars grow by the safe areas (notch, home indicator) rather than squeezing their content. */}
+        <header className="flex h-[calc(3rem+env(safe-area-inset-top))] shrink-0 items-center gap-1 border-b border-line bg-panel pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] pt-[env(safe-area-inset-top)]">
           {develop ? (
             <>
               <IconButton icon="chevronLeft" label="Previous photo" onClick={() => onStep(-1)} />
@@ -88,13 +91,14 @@ export function MobileShell({ photos, stackSizes, onOpen, onImport, onStep }: Sh
             </>
           )}
         </header>
+        <WorkflowRunner docked />
 
         <main className="relative min-h-0 flex-1">
           {develop ? (
             <Viewport onSwipe={onStep} />
           ) : photos.length === 0 ? (
             <div className="flex h-full items-center justify-center p-6 text-center text-sm text-dim">
-              {filtered ? "No photos match the filters." : "No photos here yet. Tap Import to add photos."}
+              {!catalogEmpty && filtered ? "No photos match the filters." : "No photos here yet. Tap Import to add photos."}
             </div>
           ) : (
             <PhotoGrid photos={photos} stackSizes={stackSizes} onOpen={onOpen} />
@@ -103,7 +107,7 @@ export function MobileShell({ photos, stackSizes, onOpen, onImport, onStep }: Sh
             <>
               <button type="button" aria-label="Close panel" className="absolute inset-0 z-10 bg-black/40" onClick={() => setSheet(null)} />
               <section
-                className="absolute inset-x-0 bottom-0 z-20 max-h-[65%] overflow-y-auto rounded-t-xl border-t border-line bg-panel shadow-2xl motion-safe:animate-[sheet-up_160ms_ease-out]"
+                className="absolute inset-x-0 bottom-0 z-20 max-h-[65%] overflow-y-auto rounded-t-xl border-t border-line bg-panel pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] shadow-2xl motion-safe:animate-[sheet-up_160ms_ease-out]"
                 aria-label={sheet}
                 data-testid="mobile-sheet"
               >
@@ -111,7 +115,7 @@ export function MobileShell({ photos, stackSizes, onOpen, onImport, onStep }: Sh
                   <span className="h-1 w-10 rounded-full bg-line-strong" />
                 </div>
                 {sheet === "sources" && <SourcesPanel />}
-                {sheet === "filter" && <FilterBar count={null} />}
+                {sheet === "filter" && <FilterBar count={photos.length} phone />}
                 {sheet === "info" && <InfoPanel photo={active} selection={selection} />}
                 {sheet === "adjust" && <DevelopPanel />}
                 {sheet === "presets" && <PresetPanel />}
@@ -121,7 +125,7 @@ export function MobileShell({ photos, stackSizes, onOpen, onImport, onStep }: Sh
           )}
         </main>
 
-        <nav className="flex h-14 shrink-0 border-t border-line bg-panel pb-[env(safe-area-inset-bottom)]" aria-label="Main">
+        <nav className="flex h-[calc(3.5rem+env(safe-area-inset-bottom))] shrink-0 border-t border-line bg-panel pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]" aria-label="Main">
           {tabs.map((tab) => (
             <button
               key={tab.id}

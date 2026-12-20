@@ -111,7 +111,7 @@ export function WorkflowDialog({ visiblePhotoIds, onClose }: { visiblePhotoIds: 
                   aria-pressed={w.id === current?.id}
                   disabled={editing && w.id !== current?.id}
                   onClick={() => choose(w.id)}
-                  className={`w-full truncate rounded px-2 py-1 text-left disabled:opacity-40 ${w.id === current?.id ? "bg-panel-3 text-text" : "text-dim hover:bg-panel-2 hover:text-text"}`}
+                  className={`w-full truncate rounded px-2 py-1 text-left disabled:opacity-40 pointer-coarse:py-2.5 ${w.id === current?.id ? "bg-panel-3 text-text" : "text-dim hover:bg-panel-2 hover:text-text"}`}
                 >
                   {w.name}
                   {w.builtIn && isEditedBuiltIn(custom, w.id) && <span className="text-faint"> (edited)</span>}

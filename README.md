@@ -31,6 +31,22 @@ Without them the app works on the device only and shows no cloud features.
 local only, without cloud sync, plans or cloud AI. Requirements and per-platform build steps
 (Windows, macOS, iPhone, Android, Linux): [src-tauri/README.md](src-tauri/README.md).
 
+## Trying it on a phone or tablet
+
+The app must be served over HTTPS (or from `localhost`): browsers only offer the hashing used by
+import on secure pages, so a plain `http://192.168.…` address from your computer does not work.
+
+- **Easiest:** deploy the repository to a host that builds Next.js apps (for example
+  Vercel: import the GitHub repository, choose the branch, deploy; no environment variables are
+  needed). Open the HTTPS address it gives you on the phone, and use “Add to Home Screen” to
+  install it like an app.
+- **From your own computer:** run `npm run build` and `npx next start`, then open an HTTPS tunnel
+  to `http://localhost:3000` (for example `npx cloudflared tunnel --url http://localhost:3000`)
+  and open the address it prints on the phone.
+
+`npx playwright test --project=mobile` runs the phone tests (Pixel 7 emulation, plus a phone on its
+side and a phone with a notch).
+
 ## Quality checks
 
 ```bash

@@ -47,7 +47,7 @@ export function RatingInput({
           role="radio"
           aria-checked={rating === n}
           aria-label={`${n} star${n === 1 ? "" : "s"}`}
-          className={`p-0.5 ${n <= rating ? "text-warn" : "text-faint hover:text-dim"}`}
+          className={`p-0.5 pointer-coarse:p-2.5 ${n <= rating ? "text-warn" : "text-faint hover:text-dim"}`}
           onClick={() => onChange(rating === n ? 0 : n)}
         >
           <Icon name="star" size={14} filled={n <= rating} />

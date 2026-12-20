@@ -20,7 +20,7 @@ export function Button({
   return (
     <button
       type="button"
-      className={`inline-flex h-7 items-center justify-center gap-1.5 rounded px-2.5 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-40 ${VARIANTS[variant]} ${className}`}
+      className={`inline-flex h-7 items-center justify-center gap-1.5 rounded px-2.5 text-xs pointer-coarse:h-10 pointer-coarse:px-3 font-medium transition-colors disabled:pointer-events-none disabled:opacity-40 ${VARIANTS[variant]} ${className}`}
       {...rest}
     >
       {icon && <Icon name={icon} size={14} />}
@@ -46,7 +46,7 @@ export function IconButton({
       aria-label={label}
       title={label}
       aria-pressed={active}
-      className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors disabled:pointer-events-none disabled:opacity-40 ${
+      className={`inline-flex h-7 w-7 shrink-0 pointer-coarse:h-10 pointer-coarse:w-10 items-center justify-center rounded transition-colors disabled:pointer-events-none disabled:opacity-40 ${
         active ? "bg-panel-3 text-accent" : "text-dim hover:bg-panel-3 hover:text-text"
       } ${className}`}
       {...rest}

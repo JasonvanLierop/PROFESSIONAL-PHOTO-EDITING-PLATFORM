@@ -129,7 +129,7 @@ export function ExportDialog({ photoIds, onClose }: { photoIds: string[]; onClos
                   type="button"
                   aria-pressed={presetId === p.id}
                   onClick={() => choosePreset(p.id)}
-                  className={`min-w-0 flex-1 truncate rounded px-2 py-1 text-left ${presetId === p.id ? "bg-panel-3 text-text" : "text-dim hover:bg-panel-2 hover:text-text"}`}
+                  className={`min-w-0 flex-1 truncate rounded px-2 py-1 text-left pointer-coarse:py-2.5 ${presetId === p.id ? "bg-panel-3 text-text" : "text-dim hover:bg-panel-2 hover:text-text"}`}
                 >
                   {p.name}
                 </button>

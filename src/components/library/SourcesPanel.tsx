@@ -26,7 +26,7 @@ function Row({ icon, label, count, active, onClick, depth = 0, actions }: {
 }) {
   return (
     <div className={`group flex items-center rounded ${active ? "bg-panel-3 text-text" : "text-dim hover:bg-panel-2 hover:text-text"}`}>
-      <button type="button" onClick={onClick} className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left text-xs" style={{ paddingLeft: 8 + depth * 12 }}>
+      <button type="button" onClick={onClick} className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left text-xs pointer-coarse:py-2.5" style={{ paddingLeft: 8 + depth * 12 }}>
         <Icon name={icon} size={14} />
         <span className="truncate">{label}</span>
         {count !== undefined && <span className="ml-auto text-[10px] text-faint">{count}</span>}

@@ -167,7 +167,7 @@ export function AppShell() {
       )}
       <ExportQueue />
       {workflowDialogOpen && <WorkflowDialog visiblePhotoIds={photos.map((p) => p.id)} onClose={() => useWorkflows.getState().closeDialog()} />}
-      <WorkflowRunner />
+      {!mobile && <WorkflowRunner />}
     </div>
   );
 }

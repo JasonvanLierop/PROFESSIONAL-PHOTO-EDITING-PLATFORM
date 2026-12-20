@@ -555,6 +555,7 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
           rect={{ left, top, width, height }}
           box={box}
           previewSize={outSize}
+          zoomedIn={zoom !== "fit"}
           settings={
             !showBefore && !splitShown && !cropping && !preview && status === "ready" && !message && rendererKind === "webgl" ? settings : null
           }
@@ -638,17 +639,17 @@ export function Viewport({ onSwipe }: { onSwipe?: (direction: -1 | 1) => void } 
           </span>
         )}
       </div>
-      <div className="flex h-9 shrink-0 items-center gap-1 border-t border-line bg-panel px-2 text-xs text-dim">
+      <div className="flex h-9 shrink-0 items-center gap-1 border-t border-line bg-panel pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] text-xs text-dim pointer-coarse:h-12">
         <IconButton icon="beforeAfter" label="Before / after (\\)" active={showBefore} onClick={() => setShowBefore(!showBefore)} />
         <IconButton icon="splitView" label="Split before / after (Y)" active={splitView} onClick={() => setSplitView(!splitView)} />
         <span className="mx-1 h-4 w-px bg-line" />
         <IconButton icon="fit" label="Fit to window" active={zoom === "fit"} onClick={() => (setZoom("fit"), setPan([0, 0]))} />
         <IconButton icon="zoomOut" label="Zoom out" onClick={() => zoomAt(1 / 1.25, box[0] / 2, box[1] / 2)} />
         <IconButton icon="zoomIn" label="Zoom in" onClick={() => zoomAt(1.25, box[0] / 2, box[1] / 2)} />
-        <span className="w-12 tabular-nums" data-testid="zoom-level">
+        <span className="w-12 shrink-0 tabular-nums" data-testid="zoom-level">
           {zoom === "fit" ? "Fit" : `${Math.round(photoScale * 100)} %`}
         </span>
-        <span className="ml-auto text-faint" title="Rendering engine">
+        <span className="ml-auto min-w-0 truncate text-faint" title="Rendering engine">
           {shownBy === "native" ? "Rust engine" : rendererKind === "cpu" ? "CPU rendering (no WebGL2 float support)" : rendererKind === "webgl" ? "GPU" : ""}
           {outSize[0] > 0 && ` · ${outSize[0]}×${outSize[1]} preview`}
         </span>
