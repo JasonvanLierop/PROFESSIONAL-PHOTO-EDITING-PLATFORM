@@ -12,7 +12,7 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 | M1 | Usable everywhere: Tauri 2 shell with the existing UI, local-only build, all 4 platforms | all 4 build in free CI (Windows, Android, macOS universal, iPhone unsigned); run on the owner's devices still to come |
 | M2 | Rust engine inside the app: RAW decode, render, export through the Rust core | done on desktop (decode T12, export T27, Develop preview T22); Android in code (T20), runtime check on the CI emulator pending |
 | M3 | Full develop pipeline in Rust (all panels, masks, healing) with golden tests | in progress |
-| M4 | Catalogue in SQLite + sidecars, originals stay where they are | todo |
+| M4 | Catalogue in SQLite + sidecars, originals stay where they are | crate done (T33); wiring into the app to come (T35) |
 | M5 | Local AI (masks, object removal, text search) via ONNX | todo |
 | M6 | Peer-to-peer sync between own devices, encrypted, no server | todo |
 
@@ -55,7 +55,8 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 | T29 | JPEG/WebP parity in pe-export: Rust JPEGs are ~40 % bigger than the browser's (4:4:4 at q ≥ 90) | M2 | agent | done: JPEG like Chromium/Skia (4:2:0 below q100, libjpeg box chroma), within 1 % of its size, same tables; WebP through libwebp 1.6.0 with Skia's settings: bitstream identical to Chromium's (before: 2–5× smaller and visibly worse); q100 = lossless as in browsers; libwebp notice in the About dialog |
 | T30 | iOS build on the Intel runner (simulator arch), then commit `src-tauri/gen/apple` (T16) | M1 | boss | done: app-apple on `macos-15-intel` builds the universal macOS .app + .dmg (run 50397738015, 142 MB) and the unsigned iPhone .ipa (run 50402329810, 35 MB). The simulator app needs an arm64 runner (`tauri ios build` archives with the device SDK) |
 | T34 | Native preview at HiDPI and zoomed in: send only the visible window, a transport without WebKitGTK's 8 KiB chunks (or a native surface), AI mask planes to Rust; measure on a real GPU and on macOS/Windows | M3 | agent | todo |
-| T33 | Catalogue in Rust: crate `pe-catalog` (SQLite via rusqlite bundled, FTS5 search, XMP sidecars, originals stay in place), `docs/CATALOG.md` | M4 | agent | in progress |
+| T33 | Catalogue in Rust: crate `pe-catalog` (SQLite via rusqlite bundled, FTS5 search, XMP-free `.pepedit` sidecars, originals stay in place), `docs/CATALOG.md` | M4 | agent | done: 58 tests (migrations, hostile names/queries, relink of moved files, sidecar rebuild/conflicts, corrupt files are errors); 20 000 files import in 3.0 s, re-import 79 ms, smart collection 6 ms, search 12 ms; 200-step history 786 KB vs 41 MB as copies. Tests found 3 bugs, fixed. Open: T35 |
+| T35 | Wire pe-catalog into the app: a light metadata reader (LibRaw open without unpack / EXIF, developed size), Tauri commands (spawn_blocking), the IndexedDB → SQLite migration of docs/CATALOG.md, debounced sidecar writes with a conflict dialog | M4 | agent | todo |
 
 ## Reflection log
 
@@ -150,6 +151,11 @@ One entry per finished task: what went well, what not, what changes.
   with citations (no request bodies on Android, raw responses still work). Running the Android
   path on desktop behind a build-time switch let the full UI smoke test prove it. What we cannot
   do here (no Android SDK) moved into CI as an emulator job instead of staying unproven.
+
+- **T33 (catalogue).** Writing hostile integration tests before wiring anything found three real
+  bugs (relink to the wrong original, a broken history chain, a misleading sidecar version error).
+  A typed filter tree compiled to fixed SQL with bound parameters keeps user text out of SQL by
+  construction. Next time: plan the metadata source first, import is only as good as its data.
 
 ## Phase A details
 
