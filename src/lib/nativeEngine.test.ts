@@ -5,7 +5,7 @@ import { DEFAULT_EXPORT_SETTINGS } from "@/modules/export";
 const tauri = vi.hoisted(() => ({ isTauri: vi.fn(() => true), invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => tauri);
 
-const { nativeEngine, readFrame } = await import("./nativeEngine");
+const { nativeEngine, readFrame, UPLOAD_CHUNK_BYTES } = await import("./nativeEngine");
 
 const photo = { id: 7, width: 4, height: 2, previewWidth: 2, previewHeight: 1, make: "Canon", model: "EOS", decodeMs: 1 };
 
@@ -23,6 +23,33 @@ function frameBytes(width: number, height: number, renderMs: number, rgba: numbe
 const jpeg = [0xff, 0xd8, 0xff, 0xe0];
 const exportRequest = () => ({ develop: defaultSettings(), export: structuredClone(DEFAULT_EXPORT_SETTINGS), metadata: { make: "Canon" } });
 
+const ANDROID = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/143.0.0.0 Mobile Safari/537.36";
+
+/** Node has no `Uint8Array.prototype.toBase64` yet (Chrome 140, Safari 18.2): the web views' encoder. */
+function addBase64Encoder() {
+  Object.defineProperty(Uint8Array.prototype, "toBase64", {
+    configurable: true,
+    value(this: Uint8Array) {
+      return Buffer.from(this.buffer, this.byteOffset, this.byteLength).toString("base64");
+    },
+  });
+}
+
+/** The uploaded bytes of the `upload_chunk` calls so far, each chunk checked against its offset. */
+function uploaded(): Uint8Array {
+  const chunks = tauri.invoke.mock.calls.filter(([cmd]) => cmd === "upload_chunk").map(([, args]) => args as { offset: number; total: number; data: string });
+  const bytes = new Uint8Array(chunks[0]?.total ?? 0);
+  let end = 0;
+  for (const { offset, data } of chunks) {
+    expect(offset).toBe(end);
+    const chunk = Buffer.from(data, "base64");
+    bytes.set(chunk, offset);
+    end += chunk.length;
+  }
+  expect(end).toBe(bytes.length);
+  return bytes;
+}
+
 /**
  * A fake app: answers each command after `delayMs`, as the Rust side would. `unsupported`: what
  * prepare_export and render_preview name as settings the engine cannot do.
@@ -32,6 +59,7 @@ function fakeApp(delayMs = 0, unsupported: string[] = []) {
   tauri.invoke.mockImplementation(async (cmd: string) => {
     calls.push(cmd);
     await new Promise((resolve) => setTimeout(resolve, delayMs));
+    if (cmd === "upload_chunk") return null;
     if (cmd === "open_photo") return photo;
     if (cmd === "preview_pixels") return new Uint16Array([0, 32768, 65535, 6554, 13107, 19661]).buffer;
     if (cmd === "render_preview") return unsupported.length > 0 ? unsupported : frameBytes(2, 1, 12.5, [1, 2, 3, 255, 4, 5, 6, 255]);
@@ -45,19 +73,21 @@ function fakeApp(delayMs = 0, unsupported: string[] = []) {
 beforeEach(() => {
   tauri.isTauri.mockReturnValue(true);
   tauri.invoke.mockReset();
+  addBase64Encoder();
 });
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
+  delete (Uint8Array.prototype as { toBase64?: unknown }).toBase64;
 });
 
 describe("nativeEngine", () => {
-  it("is only available inside the app, and not on Android", () => {
+  it("is available inside the app, on Android too, and not in a browser", () => {
+    expect(nativeEngine()).not.toBeNull();
+    vi.stubGlobal("navigator", { userAgent: ANDROID });
     expect(nativeEngine()).not.toBeNull();
     tauri.isTauri.mockReturnValue(false);
-    expect(nativeEngine()).toBeNull();
-    tauri.isTauri.mockReturnValue(true);
-    vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36" });
     expect(nativeEngine()).toBeNull();
   });
 
@@ -146,5 +176,98 @@ describe("nativeEngine", () => {
     const engine = nativeEngine()!;
     await Promise.all([engine.exportPhoto(new Uint8Array(1), { raw: true }, exportRequest()), engine.decode(new Uint8Array(2), { raw: true })]);
     expect(calls).toEqual(["prepare_export", "export_photo", "open_photo", "preview_pixels"]);
+  });
+  describe("on Android, where requests have no body", () => {
+    beforeEach(() => vi.stubGlobal("navigator", { userAgent: ANDROID }));
+
+    /** A photo of `length` bytes that no two chunks share a pattern of. */
+    function photoBytes(length: number): Uint8Array {
+      const bytes = new Uint8Array(length);
+      for (let i = 0; i < length; i++) bytes[i] = (i * 31 + (i >> 12)) & 255;
+      return bytes;
+    }
+    /** Whether the upload is `bytes` (a byte-wise toEqual of megabytes takes seconds). */
+    const uploadedIs = (bytes: Uint8Array) => Buffer.from(uploaded()).equals(bytes);
+
+    it("uploads the photo in base64 chunks, then opens it without a body", async () => {
+      const calls = fakeApp();
+      const bytes = photoBytes(2 * UPLOAD_CHUNK_BYTES + 5);
+      const { photo: opened } = await nativeEngine()!.decode(bytes, { raw: true, maxSize: 2560, keepForPreview: true });
+      expect(calls).toEqual(["upload_chunk", "upload_chunk", "upload_chunk", "open_photo", "preview_pixels"]);
+      expect(uploadedIs(bytes)).toBe(true);
+      expect(tauri.invoke).toHaveBeenCalledWith("open_photo", {}, { headers: { "x-photo-kind": "raw", "x-max-size": "2560", "x-keep-for-preview": "1" } });
+      expect(opened).toEqual(photo);
+      expect(performance.getEntriesByName("nativeEngine.upload").length).toBeGreaterThan(0);
+    });
+
+    it("sends one chunk for an empty file, so that the engine reports it", async () => {
+      const calls = fakeApp();
+      await nativeEngine()!.decode(new Uint8Array(0), { raw: true });
+      expect(calls).toEqual(["upload_chunk", "open_photo", "preview_pixels"]);
+      expect(tauri.invoke).toHaveBeenCalledWith("upload_chunk", { offset: 0, total: 0, data: "" });
+    });
+
+    it("sends each chunk after the one before has arrived", async () => {
+      let inFlight = 0;
+      let most = 0;
+      tauri.invoke.mockImplementation(async (cmd: string) => {
+        inFlight++;
+        most = Math.max(most, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight--;
+        return cmd === "open_photo" ? photo : new Uint16Array(6).buffer;
+      });
+      await nativeEngine()!.decode(photoBytes(3 * UPLOAD_CHUNK_BYTES), { raw: true });
+      expect(most).toBe(1);
+      expect(uploadedIs(photoBytes(3 * UPLOAD_CHUNK_BYTES))).toBe(true);
+    });
+
+    it("stops at a refused chunk and does not open the photo", async () => {
+      fakeApp();
+      tauri.invoke.mockResolvedValueOnce(null).mockRejectedValueOnce("not enough memory for the photo");
+      await expect(nativeEngine()!.decode(photoBytes(3 * UPLOAD_CHUNK_BYTES), { raw: true })).rejects.toBe("not enough memory for the photo");
+      expect(tauri.invoke.mock.calls.map(([cmd]) => cmd)).toEqual(["upload_chunk", "upload_chunk"]);
+      // The next call is served as usual.
+      await expect(nativeEngine()!.decode(photoBytes(10), { raw: true })).resolves.toBeTruthy();
+    });
+
+    it("uploads the photo of an export too", async () => {
+      const calls = fakeApp();
+      const bytes = photoBytes(100);
+      const file = await nativeEngine()!.exportPhoto(bytes, { raw: true, maxSize: 4096 }, exportRequest());
+      expect(calls).toEqual(["prepare_export", "upload_chunk", "export_photo"]);
+      expect(uploadedIs(bytes)).toBe(true);
+      expect(tauri.invoke).toHaveBeenLastCalledWith("export_photo", {}, { headers: { "x-photo-kind": "raw", "x-max-size": "4096" } });
+      expect(Array.from(file!)).toEqual(jpeg);
+    });
+
+    it("encodes with the data URL encoder where the web view has no Uint8Array.toBase64", async () => {
+      delete (Uint8Array.prototype as { toBase64?: unknown }).toBase64;
+      vi.stubGlobal(
+        "FileReader",
+        class {
+          result: string | null = null;
+          onload: (() => void) | null = null;
+          readAsDataURL(blob: Blob) {
+            void blob.arrayBuffer().then((buffer) => {
+              this.result = `data:application/octet-stream;base64,${Buffer.from(buffer).toString("base64")}`;
+              this.onload?.();
+            });
+          }
+        },
+      );
+      fakeApp();
+      const bytes = photoBytes(UPLOAD_CHUNK_BYTES + 1);
+      await nativeEngine()!.decode(bytes, { raw: true });
+      expect(uploadedIs(bytes)).toBe(true);
+    });
+  });
+
+  it("uploads in chunks on any platform when built with NEXT_PUBLIC_NATIVE_UPLOAD=chunks (the smoke test of Android's path)", async () => {
+    vi.stubEnv("NEXT_PUBLIC_NATIVE_UPLOAD", "chunks");
+    const calls = fakeApp();
+    await nativeEngine()!.decode(new Uint8Array([1, 2, 3]), { raw: true });
+    expect(calls).toEqual(["upload_chunk", "open_photo", "preview_pixels"]);
+    expect(tauri.invoke).toHaveBeenCalledWith("upload_chunk", { offset: 0, total: 3, data: "AQID" });
   });
 });

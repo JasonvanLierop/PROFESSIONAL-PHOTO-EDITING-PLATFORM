@@ -15,6 +15,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::export::ExportRequest;
+use crate::upload::Upload;
 
 /// Up to this preview size RAW files are decoded at half size (2×2 binning instead of
 /// demosaicing): about four times faster and ample for the screen. Same rule as the web app's
@@ -138,6 +139,8 @@ pub struct Session {
     last_id: u64,
     /// Settings of this window's next export, from `prepare_export`.
     pub pending_export: Option<ExportRequest>,
+    /// The photo this window is sending in chunks, where it cannot send a raw body (Android).
+    pub upload: Upload,
 }
 
 impl Session {

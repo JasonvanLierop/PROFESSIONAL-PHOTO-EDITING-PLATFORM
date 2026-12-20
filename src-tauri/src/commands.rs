@@ -2,9 +2,11 @@
 //!
 //! The page sends the photo's bytes, never a path: it already holds the file the user picked or
 //! dropped, so the app needs no file-system access at all and the page cannot make it read
-//! anything else. Every window has its own [`Session`]. Decoding, rendering and exporting run on
-//! Tauri's blocking thread pool, not on the main thread. Pixels and files go back as raw bytes
-//! (`tauri::ipc::Response`), not as JSON arrays.
+//! anything else. The bytes are the raw request body, or, on Android, whose web view sends no
+//! request bodies, a base64 upload sent before (`upload_chunk`, `upload.rs`). Every window has its
+//! own [`Session`]. Decoding, rendering and exporting run on Tauri's blocking thread pool, not on
+//! the main thread. Pixels and files go back as raw bytes (`tauri::ipc::Response`), not as JSON
+//! arrays, on Android too.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -81,16 +83,47 @@ fn parse_open_headers(headers: &HeaderMap) -> Result<(PhotoKind, Option<u32>), S
     Ok((kind, max_size))
 }
 
-/// Opens a photo from its bytes (the request body) for this window: for `preview_pixels`, and
-/// with the header `x-keep-for-preview: 1` for `render_preview` too.
+/// The photo a command was sent: its raw request body, or none where the web view sends no
+/// bodies (Android). Then the command takes the photo this window uploaded with `upload_chunk`.
+struct SentPhoto(Option<Vec<u8>>);
+
+impl SentPhoto {
+    fn of(request: &Request<'_>) -> Self {
+        // The body is borrowed from the request; the blocking task needs its own copy.
+        Self(match request.body() {
+            InvokeBody::Raw(bytes) => Some(bytes.clone()),
+            InvokeBody::Json(_) => None,
+        })
+    }
+
+    fn bytes(self, command: &str, session: &mut Session) -> Result<Vec<u8>, String> {
+        match self.0 {
+            Some(bytes) => Ok(bytes),
+            None => session.upload.take().map_err(|e| format!("{command} expects the photo's bytes as the request body or uploaded with upload_chunk: {e}")),
+        }
+    }
+}
+
+/// Receives the base64 chunk `data` of a photo of `total` bytes, starting at byte `offset`, for
+/// the next `open_photo` or `export_photo` (where requests carry no body: Android). Chunks come
+/// in order; one at offset 0 starts a new photo (`Upload::receive`).
+#[tauri::command]
+pub async fn upload_chunk(offset: u64, total: u64, data: String, webview: Webview, engines: State<'_, Engines>) -> Result<(), String> {
+    with_session(&engines, &webview, move |session| session.upload.receive(offset, total, &data)).await
+}
+
+/// Opens a photo from its bytes (`SentPhoto`) for this window: for `preview_pixels`, and with the
+/// header `x-keep-for-preview: 1` for `render_preview` too.
 #[tauri::command]
 pub async fn open_photo(request: Request<'_>, webview: Webview, engines: State<'_, Engines>) -> Result<SessionPhoto, String> {
-    let InvokeBody::Raw(bytes) = request.body() else { return Err("open_photo expects the photo's bytes as the request body".into()) };
     let (kind, max_size) = parse_open_headers(request.headers())?;
     let keep = keeps_for_preview(request.headers());
-    // The body is borrowed from the request; the blocking task needs its own copy.
-    let bytes = bytes.clone();
-    with_session(&engines, &webview, move |session| session.open(&bytes, kind, max_size, keep)).await
+    let sent = SentPhoto::of(&request);
+    with_session(&engines, &webview, move |session| {
+        let bytes = sent.bytes("open_photo", session)?;
+        session.open(&bytes, kind, max_size, keep)
+    })
+    .await
 }
 
 /// The last opened photo as linear Rec.2020 RGB u16 (see `Session::preview_pixels`).
@@ -143,15 +176,18 @@ pub async fn prepare_export(develop: Value, export: Value, metadata: Value, webv
     .await
 }
 
-/// Exports a photo with the settings `prepare_export` kept: the photo's bytes as the raw request
-/// body, with `open_photo`'s headers (`x-max-size`: the long side to decode at). Returns the
-/// encoded file. The window's open photo is not touched.
+/// Exports a photo (`SentPhoto`) with the settings `prepare_export` kept, with `open_photo`'s
+/// headers (`x-max-size`: the long side to decode at). Returns the encoded file. The window's
+/// open photo is not touched.
 #[tauri::command]
 pub async fn export_photo(request: Request<'_>, webview: Webview, engines: State<'_, Engines>) -> Result<Response, String> {
-    let InvokeBody::Raw(bytes) = request.body() else { return Err("export_photo expects the photo's bytes as the request body".into()) };
     let (kind, max_size) = parse_open_headers(request.headers())?;
-    let settings = with_session(&engines, &webview, |session| session.pending_export.take().ok_or_else(|| "export_photo needs prepare_export first".to_string())).await?;
-    let bytes = bytes.clone();
+    let sent = SentPhoto::of(&request);
+    let (settings, bytes) = with_session(&engines, &webview, move |session| {
+        let settings = session.pending_export.take().ok_or("export_photo needs prepare_export first")?;
+        Ok((settings, sent.bytes("export_photo", session)?))
+    })
+    .await?;
     // Seconds of work that do not need the session: it stays free for the window's preview.
     blocking(move || export::export_photo(&bytes, kind, max_size, &settings)).await.map(Response::new)
 }
@@ -220,6 +256,17 @@ mod tests {
         assert!(error.starts_with("the photo engine failed") && error.contains("decoder bug"), "{error}");
         let next = tauri::async_runtime::block_on(run_blocking(session, |session| session.preview_pixels()));
         assert_eq!(next.unwrap_err(), "no photo is open");
+    }
+
+    #[test]
+    fn a_command_without_a_body_takes_the_uploaded_photo() {
+        let mut session = Session::default();
+        assert_eq!(SentPhoto(Some(b"body".to_vec())).bytes("open_photo", &mut session).unwrap(), b"body");
+        let error = SentPhoto(None).bytes("open_photo", &mut session).unwrap_err();
+        assert_eq!(error, "open_photo expects the photo's bytes as the request body or uploaded with upload_chunk: no photo was uploaded");
+        session.upload.receive(0, 3, "YWJj").unwrap();
+        assert_eq!(SentPhoto(None).bytes("export_photo", &mut session).unwrap(), b"abc");
+        assert!(SentPhoto(None).bytes("export_photo", &mut session).is_err(), "an upload serves one command");
     }
 
     #[test]

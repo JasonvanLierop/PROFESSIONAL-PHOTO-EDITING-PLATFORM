@@ -21,6 +21,9 @@ tauri = { version = "=2.13.1", features = [] }
 pe-develop = { path = "../native/crates/pe-develop" }
 pe-export = { path = "../native/crates/pe-export" }
 pe-raw = { path = "../native/crates/pe-raw" }
+# Photos as base64 where the web view cannot send raw bytes (Android, src/upload.rs); already in
+# the lock file through Tauri's dependencies.
+base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

@@ -8,7 +8,7 @@ import type { ExportSettings } from "@/modules/export";
  * runs inside the installable app. `nativeEngine()` is null in a browser, which keeps the
  * WebAssembly/WebGL path. Per window the engine keeps the photo it decoded last and the one
  * Develop shows (`keepForPreview`); calls are queued so that decoding a photo and reading its
- * pixels cannot interleave with another caller's photo.
+ * pixels cannot interleave with another caller's photo, nor with an upload (`sendPhoto`).
  */
 
 export interface NativePhoto {
@@ -97,12 +97,68 @@ async function measured<T>(name: string, task: () => Promise<T>): Promise<T> {
   return result;
 }
 
-/** How a photo travels: its kind, decode size and purpose as headers, its bytes as the raw body. */
+/** A photo's kind, decode size and purpose, as the headers of the command that takes it. */
 function photoHeaders({ raw, maxSize, keepForPreview }: NativeOpenOptions): Record<string, string> {
   const headers: Record<string, string> = { "x-photo-kind": raw ? "raw" : "image" };
   if (maxSize !== undefined && Number.isFinite(maxSize)) headers["x-max-size"] = String(Math.max(1, Math.round(maxSize)));
   if (keepForPreview) headers["x-keep-for-preview"] = "1";
   return headers;
+}
+
+/**
+ * Whether a Uint8Array argument reaches the engine as the raw request body. It does everywhere
+ * but on Android, whose web view gives the app no request bodies: Tauri sends invokes there as
+ * JSON messages, in which bytes would become arrays of numbers (src-tauri/README.md, Android).
+ * There a photo is uploaded as base64 chunks instead. Building with
+ * `NEXT_PUBLIC_NATIVE_UPLOAD=chunks` does the same everywhere, to test Android's path on a
+ * desktop (`npm run test:tauri`); it is not a user setting.
+ */
+function sendsRawBodies(): boolean {
+  return process.env.NEXT_PUBLIC_NATIVE_UPLOAD !== "chunks" && !/android/i.test(navigator.userAgent);
+}
+
+/** Photo bytes per `upload_chunk` call: 4 MiB, sent as 5.6 MB of base64 text. */
+export const UPLOAD_CHUNK_BYTES = 4 << 20;
+
+/**
+ * Calls `command` with a photo: as the raw request body, or, where the web view cannot send one
+ * (`sendsRawBodies`), uploaded in chunks first, which the command then takes from the window's
+ * upload (src-tauri/src/upload.rs).
+ */
+async function sendPhoto<T>(command: string, bytes: Uint8Array, options: NativeOpenOptions): Promise<T> {
+  const headers = photoHeaders(options);
+  if (sendsRawBodies()) return invoke<T>(command, bytes, { headers });
+  await measured("upload", () => upload(bytes));
+  return invoke<T>(command, {}, { headers });
+}
+
+/** Sends `bytes` in base64 chunks, in order; each chunk is encoded while the one before travels. */
+async function upload(bytes: Uint8Array): Promise<void> {
+  const total = bytes.length;
+  let previous: Promise<unknown> = Promise.resolve();
+  for (let offset = 0; offset === 0 || offset < total; offset += UPLOAD_CHUNK_BYTES) {
+    const [data] = await Promise.all([toBase64(bytes.subarray(offset, offset + UPLOAD_CHUNK_BYTES)), previous]);
+    previous = invoke("upload_chunk", { offset, total, data });
+  }
+  await previous;
+}
+
+/**
+ * Base64 of `bytes`: the built-in encoder (Chrome 140, Safari 18.2 and later), or else the
+ * browser's own one for data URLs, for older Android web views.
+ */
+function toBase64(bytes: Uint8Array): string | Promise<string> {
+  const encoder = (bytes as Uint8Array & { toBase64?: () => string }).toBase64;
+  if (encoder) return encoder.call(bytes);
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = reader.result as string;
+      resolve(url.slice(url.indexOf(",") + 1));
+    };
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(new Blob([bytes as Uint8Array<ArrayBuffer>]));
+  });
 }
 
 /** Bytes before a frame's pixels: width, height (u32) and render time in ms (f32), little-endian. */
@@ -123,8 +179,7 @@ const engine: NativeEngine = {
   decode: (bytes, options) =>
     exclusive(() =>
       measured("decode", async () => {
-        // A Uint8Array argument travels as the raw request body (no JSON, no copy into an array).
-        const photo = await invoke<NativePhoto>("open_photo", bytes, { headers: photoHeaders(options) });
+        const photo = await sendPhoto<NativePhoto>("open_photo", bytes, options);
         // Linear Rec.2020 RGB, 16 bits: LibRaw's output format, converted as the WebAssembly path does.
         const samples = new Uint16Array(await invoke<ArrayBuffer>("preview_pixels"));
         if (samples.length !== photo.previewWidth * photo.previewHeight * 3) throw new Error("The native engine returned a preview of the wrong size.");
@@ -151,15 +206,12 @@ const engine: NativeEngine = {
         console.info(`Exporting in the browser: the native engine cannot do ${unsupported.join(", ")} yet.`);
         return null;
       }
-      return measured("export", async () => new Uint8Array(await invoke<ArrayBuffer>("export_photo", bytes, { headers: photoHeaders(options) })));
+      return measured("export", async () => new Uint8Array(await sendPhoto<ArrayBuffer>("export_photo", bytes, options)));
     }),
   info: () => exclusive(() => invoke<NativeEngineInfo>("engine_info")),
 };
 
-/**
- * The native engine inside the installable app, null in a browser. Also null on Android: Tauri
- * cannot send raw request bodies there yet, and photos as JSON number arrays would be too slow.
- */
+/** The native engine inside the installable app (desktop and mobile), null in a browser. */
 export function nativeEngine(): NativeEngine | null {
-  return isTauri() && !/android/i.test(navigator.userAgent) ? engine : null;
+  return isTauri() ? engine : null;
 }
