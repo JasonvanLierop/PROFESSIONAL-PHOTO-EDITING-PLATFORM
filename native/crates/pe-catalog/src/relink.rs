@@ -1,5 +1,8 @@
 //! Finding originals that were moved or renamed outside the app: check which paths are gone,
 //! then look for files with the same quick hash in a folder the user points at.
+//!
+//! A relinked original takes its photos along: the photo and its virtual copies move to the
+//! library folder that importing the new path afresh would give them.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -8,7 +11,7 @@ use rusqlite::Transaction;
 use serde::Serialize;
 
 use crate::hash::{sample_file, FileSample};
-use crate::import::{scan, ImportFailure, ImportProgress};
+use crate::import::{scan, single_file_folder, ImportFailure, ImportProgress};
 use crate::photos::{file_name_of, path_text};
 use crate::{savepoint, Catalog, Error, Result};
 
@@ -31,9 +34,11 @@ pub struct RelinkReport {
     pub failed: Vec<ImportFailure>,
 }
 
-/// Points a file record at its new path. A sidecar the catalogue knew is written again at the
-/// new place (unless one with the same content is already there, which the sidecar code sees).
-pub(crate) fn move_file(tx: &Transaction, file_id: i64, new_path: &str, sample: &FileSample) -> Result<()> {
+/// Points a file record at its new path and moves all its photos (the photo and its virtual
+/// copies) to the library `folder` of that path; the search index follows by trigger. A sidecar
+/// the catalogue knew is written again at the new place (unless one with the same content is
+/// already there, which the sidecar code sees).
+pub(crate) fn move_file(tx: &Transaction, file_id: i64, new_path: &str, folder: &str, sample: &FileSample) -> Result<()> {
     tx.prepare_cached(
         "UPDATE files SET path = ?, modified_ms = ?, missing = 0, sidecar_dirty = sidecar_dirty + (sidecar_hash IS NOT NULL) WHERE id = ?",
     )?
@@ -42,6 +47,7 @@ pub(crate) fn move_file(tx: &Transaction, file_id: i64, new_path: &str, sample: 
         Some(rusqlite::ErrorCode::ConstraintViolation) => Error::InvalidInput(format!("{new_path} is already in the catalogue as another photo")),
         _ => e.into(),
     })?;
+    tx.prepare_cached("UPDATE photos SET folder = ? WHERE file_id = ?")?.execute(rusqlite::params![folder, file_id])?;
     Ok(())
 }
 
@@ -54,6 +60,8 @@ struct Lost {
 /// A file with the content of one or more missing originals.
 struct Hit {
     path: PathBuf,
+    /// Its library folder, as importing the searched folder would give it.
+    folder: String,
     sample: FileSample,
 }
 
@@ -124,7 +132,8 @@ impl Catalog {
     /// Looks for the missing originals in `folder` (recursively) by content and points the
     /// catalogue at the files found. Only files whose size matches a missing original are
     /// read. Where several files or originals share a content, file names decide; files that
-    /// still fit more than one original are listed as ambiguous.
+    /// still fit more than one original are listed as ambiguous. A relinked photo moves to the
+    /// library folder that importing `folder` would give its file.
     pub fn relink_folder(&self, folder: &Path, progress: &mut dyn FnMut(&ImportProgress)) -> Result<RelinkReport> {
         self.check_originals()?;
         let lost: Vec<(u64, Lost)> = self.read(|conn| {
@@ -162,7 +171,7 @@ impl Catalog {
             for index in same_content {
                 matches[index].push(hits.len());
             }
-            hits.push(Hit { path: candidate.path.clone(), sample });
+            hits.push(Hit { path: candidate.path.clone(), folder: candidate.folder.clone(), sample });
         }
         progress(&ImportProgress { done: total, total, current: String::new() });
 
@@ -177,7 +186,7 @@ impl Catalog {
                 .zip(&chosen)
                 .filter_map(|(file, hit)| hit.map(|hit| (file, &hits[hit])))
                 .map(|(file, hit)| {
-                    let result = path_text(&hit.path).and_then(|new_path| savepoint(tx, || move_file(tx, file.file_id, &new_path, &hit.sample)).map(|_| new_path));
+                    let result = path_text(&hit.path).and_then(|new_path| savepoint(tx, || move_file(tx, file.file_id, &new_path, &hit.folder, &hit.sample)).map(|_| new_path));
                     (file.path.clone(), hit.path.clone(), result)
                 })
                 .collect::<Vec<_>>())
@@ -193,9 +202,11 @@ impl Catalog {
     }
 
     /// Points a photo's original at `new_path` by hand. The file there must have the same
-    /// content (quick hash) as the original.
+    /// content (quick hash) as the original. Its photos move to the library folder that
+    /// importing `new_path` on its own gives: the name of the folder it is in.
     pub fn relink(&self, id: &str, new_path: &Path) -> Result<()> {
         let path = path_text(new_path)?;
+        let folder = single_file_folder(Path::new(&path));
         let sample = sample_file(new_path).map_err(|e| Error::io(new_path, e))?;
         self.write(|tx| {
             let pk = crate::photos::photo_pk(tx, id)?;
@@ -204,7 +215,7 @@ impl Catalog {
             if hash != sample.quick_hash {
                 return Err(Error::InvalidInput(format!("{} is not the same photo (its content differs)", new_path.display())));
             }
-            move_file(tx, file_id, &path, &sample)
+            move_file(tx, file_id, &path, &folder, &sample)
         })
     }
 }

@@ -4,7 +4,7 @@
 //! Each file is handled on its own and one bad file never stops the import. Importing again is
 //! cheap and changes nothing: a known path with the same size and time is skipped without
 //! reading it. A new path whose content matches a missing original is that original, moved:
-//! the catalogue follows it instead of adding a second photo.
+//! the catalogue follows it (path and library folder) instead of adding a second photo.
 //!
 //! Files are read (hash, metadata, sidecar) outside the database lock and stored in batches,
 //! so the app stays responsive while a large folder imports.
@@ -133,7 +133,6 @@ pub(crate) fn scan(sources: &[PathBuf], failed: &mut Vec<ImportFailure>) -> Vec<
     let mut found = Vec::new();
     let mut seen = HashSet::new();
     for source in sources {
-        let base = source.parent().unwrap_or(source);
         let metadata = match fs::metadata(source) {
             Ok(metadata) => metadata,
             Err(e) => {
@@ -144,10 +143,12 @@ pub(crate) fn scan(sources: &[PathBuf], failed: &mut Vec<ImportFailure>) -> Vec<
         if !metadata.is_dir() {
             // A file chosen by the user is imported whatever its name.
             if seen.insert(source.clone()) {
-                found.push(Candidate { path: source.clone(), folder: folder_of(source, base.parent().unwrap_or(base)) });
+                found.push(Candidate { path: source.clone(), folder: single_file_folder(source) });
             }
             continue;
         }
+        // Library folders start at the imported folder itself ("Shoots/2024", not "2024").
+        let base = source.parent().unwrap_or(source);
         let mut folders = vec![source.clone()];
         while let Some(folder) = folders.pop() {
             let entries = match fs::read_dir(&folder) {
@@ -200,6 +201,13 @@ fn folder_of(file: &Path, base: &Path) -> String {
     let folder = file.parent().unwrap_or(file);
     let relative = folder.strip_prefix(base).unwrap_or(folder);
     relative.components().map(|part| part.as_os_str().to_string_lossy()).filter(|part| part != "/" && part != "\\").collect::<Vec<_>>().join("/")
+}
+
+/// The library folder of a file imported on its own: the name of the folder it is in, as if
+/// that folder had been imported.
+pub(crate) fn single_file_folder(file: &Path) -> String {
+    let folder = file.parent().unwrap_or(file);
+    folder_of(file, folder.parent().unwrap_or(folder))
 }
 
 /// A candidate read and ready to store.
@@ -328,7 +336,7 @@ fn store(tx: &Transaction, file: &Prepared, options: &ImportOptions) -> Result<(
         .query_map(rusqlite::params![file.sample.size, file.sample.quick_hash], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     if let Some((file_id, _)) = same_content.iter().find(|(_, path)| !Path::new(path).exists()) {
-        crate::relink::move_file(tx, *file_id, &file.path_text, &file.sample)?;
+        crate::relink::move_file(tx, *file_id, &file.path_text, &file.folder, &file.sample)?;
         return Ok((Stored::Relinked, Vec::new()));
     }
     if options.skip_duplicates && !same_content.is_empty() {
@@ -362,5 +370,7 @@ mod tests {
         assert_eq!(folder_of(Path::new("/p/2024/Wedding/a.jpg"), Path::new("/p")), "2024/Wedding");
         assert_eq!(folder_of(Path::new("/p/2024/a.jpg"), Path::new("/p")), "2024");
         assert_eq!(folder_of(Path::new("/a.jpg"), Path::new("/")), "");
+        assert_eq!(single_file_folder(Path::new("/p/2024/a.jpg")), "2024");
+        assert_eq!(single_file_folder(Path::new("/a.jpg")), "");
     }
 }
