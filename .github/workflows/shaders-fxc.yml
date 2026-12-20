@@ -19,7 +19,9 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # On the app branch a run finishes, so every pushed state gets a result (a newer push waits,
+  # replacing only a run that has not started); elsewhere a newer push cancels the older run.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/claude/rust-poc' }}
 
 jobs:
   hlsl:
