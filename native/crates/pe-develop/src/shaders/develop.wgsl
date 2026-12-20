@@ -20,6 +20,7 @@
 //   dark_downsample                       dehaze.wgsl
 //   luma_downsample, blur                 filters.wgsl
 //   light_downsample                      creative.wgsl
+//   background_downsample                 background.wgsl
 
 const MAX_POINT_COLORS: u32 = 8u;
 
@@ -113,6 +114,14 @@ struct Params {
     soft_plane: PlaneInfo,
     tilt_near_plane: PlaneInfo,
     tilt_far_plane: PlaneInfo,
+    // Background replacement (background.wgsl). x: mode (0 keep, 1 remove, 2 colour, 3 blur),
+    // y: offset of the subject's AI plane in `planes`, zw: its size.
+    background: vec4<u32>,
+    // The colour of mode 2 (xyz, linear).
+    background_color: vec4<f32>,
+    // Background estimates (four planes each, see background.wgsl; zero when unused).
+    background_edge_plane: PlaneInfo,
+    background_blur_plane: PlaneInfo,
     // The image pixels the image buffers hold (img_in after the first pass, img_out): xy first
     // pixel, zw size.
     window: vec4<u32>,
@@ -123,8 +132,8 @@ struct Params {
 // Per-dispatch arguments, filled by PassArgs in gpu.rs.
 struct PassArgs {
     // develop: x first stage, y last stage (0 linear, 1 tone, 2 colour, 3 masks, 4 creative,
-    // 5 final). Downsample: x block factor (light_downsample: y spread), zw the plane's first
-    // block. Blur: x kernel radius, y 1 for the vertical direction.
+    // 5 final, 6 background). Downsample: x block factor (light_downsample: y spread), zw the
+    // plane's first block. Blur: x kernel radius, y 1 for the vertical direction.
     mode: vec4<u32>,
     // Plane passes: x input offset, y output offset (in floats), z plane width, w plane height.
     plane: vec4<u32>,
@@ -143,12 +152,14 @@ struct PassArgs {
 @group(0) @binding(3) var<storage, read> lut: array<f32>;
 // RGBA8 (sRGB-encoded output space), one u32 per pixel of the last pass's region, for display.
 @group(0) @binding(4) var<storage, read_write> out_rgba8: array<u32>;
-// Optional float results: 6 floats per pixel, encoded working RGB then output RGB.
+// Optional float results: 7 floats per pixel, encoded working RGB, output RGB, alpha.
 @group(0) @binding(5) var<storage, read_write> out_f32: array<f32>;
-// Encoded result of a pass that is not the last one.
+// Encoded result of a pass that is not the last one. Alpha is 1, except in the image entering
+// the background stage: there it carries the subject's coverage (see background.wgsl).
 @group(0) @binding(6) var<storage, read_write> img_out: array<vec4<f32>>;
 // The planes the stages read: mask planes uploaded from the CPU (brush, AI selections), then the
-// blurred planes (dark channel, clarity, texture, mask clarity, light buffers, sharpening).
+// blurred planes (dark channel, clarity, texture, mask clarity, light buffers, sharpening,
+// background estimates).
 @group(0) @binding(7) var<storage, read> planes: array<f32>;
 // Plane passes: input and output plane.
 @group(0) @binding(8) var<storage, read> plane_in: array<f32>;
@@ -205,6 +216,7 @@ fn develop_pixel(pixel: vec2<u32>, i: u32) -> vec3<f32> {
     if (runs(3u)) { c = masks_stage(c, pixel); }
     if (runs(4u)) { c = creative_stage(c, pixel); }
     if (runs(5u)) { c = final_stage(c, pixel); }
+    if (runs(6u)) { c = background_stage(c, pixel); }
     return c;
 }
 
@@ -213,7 +225,7 @@ fn develop_to_image(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= pass_args.region.z || id.y >= pass_args.region.w) { return; }
     let pixel = pass_args.region.xy + id.xy;
     let i = image_index(pixel);
-    img_out[i] = vec4<f32>(develop_pixel(pixel, i), 1.0);
+    img_out[i] = vec4<f32>(develop_pixel(pixel, i), image_alpha(pixel));
 }
 
 // The last pass: also converts to the output space. The output buffers hold the region.
@@ -223,12 +235,14 @@ fn develop_to_output(@builtin(global_invocation_id) id: vec3<u32>) {
     let pixel = pass_args.region.xy + id.xy;
     let e = develop_pixel(pixel, image_index(pixel));
     let o = to_output(e);
-    let q = vec3<u32>(round(o * 255.0));
+    let alpha = output_alpha(pixel);
+    let q = vec4<u32>(round(vec4<f32>(o, alpha) * 255.0));
     let i = id.y * pass_args.region.z + id.x;
-    out_rgba8[i] = q.r | (q.g << 8u) | (q.b << 16u) | (255u << 24u);
+    out_rgba8[i] = q.r | (q.g << 8u) | (q.b << 16u) | (q.a << 24u);
     if (params.dims.z == 1u) {
-        let j = i * 6u;
+        let j = i * 7u;
         out_f32[j] = e.r; out_f32[j + 1u] = e.g; out_f32[j + 2u] = e.b;
         out_f32[j + 3u] = o.r; out_f32[j + 4u] = o.g; out_f32[j + 5u] = o.b;
+        out_f32[j + 6u] = alpha;
     }
 }

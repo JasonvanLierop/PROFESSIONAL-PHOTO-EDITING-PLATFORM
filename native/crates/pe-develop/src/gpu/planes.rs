@@ -1,11 +1,13 @@
 //! The planes the whole-image passes make (dehaze's dark channel, clarity, texture, mask clarity,
-//! the light buffers of the creative looks, sharpening) and where they live in the planes buffer.
+//! the light buffers of the creative looks, sharpening, the background estimates) and where they
+//! live in the planes buffer.
 
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
 use super::tiles::Rect;
+use crate::background::Replacement;
 use crate::cpu::dehaze::{dark_channel_factor, DARK_CHANNEL_SIGMA};
 use crate::cpu::filters::{blur_plan, kernel_radius, reduced_size};
 use crate::creative::Spread;
@@ -53,6 +55,8 @@ pub(super) enum PlaneSlot {
     TiltNear,
     TiltFar,
     Sharpen,
+    BackgroundEdge,
+    BackgroundBlur,
 }
 
 /// How a plane is made from the image before it is blurred.
@@ -64,6 +68,9 @@ pub(super) enum Reduce {
     DarkChannel,
     /// Average of the light a creative look spreads: three planes (red, green, blue).
     Light(Spread),
+    /// Average of the linear colour weighted by how surely it is background, and of the weight:
+    /// four planes (see background.rs).
+    Background,
 }
 
 /// A whole-image pass: the image entering `stage` is reduced in blocks of `factor` × `factor`
@@ -112,15 +119,21 @@ impl PlanePass {
         if p.sharpening_active() {
             passes.push(blurred(Sharpen, Stage::Final, Reduce::Luma, p.sharpen_sigma));
         }
+        if let Some(bg) = &p.background {
+            passes.push(blurred(BackgroundEdge, Stage::Background, Reduce::Background, bg.edge_sigma));
+            if bg.replacement == Replacement::Blur {
+                passes.push(blurred(BackgroundBlur, Stage::Background, Reduce::Background, bg.blur_sigma));
+            }
+        }
         passes
     }
 
-    /// Planes per pass: three for a light buffer, else one.
+    /// Planes per pass: three for a light buffer, four for a background estimate, else one.
     pub fn channels(&self) -> u64 {
-        if matches!(self.reduce, Reduce::Light(_)) {
-            3
-        } else {
-            1
+        match self.reduce {
+            Reduce::Light(_) => 3,
+            Reduce::Background => 4,
+            Reduce::Luma | Reduce::DarkChannel => 1,
         }
     }
 
@@ -156,9 +169,9 @@ impl PlanePass {
 
 /// Where the planes of a render live in the planes buffer.
 pub(super) struct PlaneLayout {
-    /// Mask planes (brush strokes, AI selections) uploaded from the CPU, each once. They come
-    /// first, so their offsets do not depend on the other settings and an unchanged set of planes
-    /// is not uploaded again.
+    /// Mask planes (brush strokes, AI selections, the background's subject) uploaded from the CPU,
+    /// each once. They come first, so their offsets do not depend on the other settings and an
+    /// unchanged set of planes is not uploaded again.
     pub uploaded: Vec<(Arc<MaskPlane>, PlaneInfo)>,
     /// Offset (in floats) of each pass's planes, in the order of the passes.
     pub offsets: Vec<u64>,
@@ -171,7 +184,8 @@ impl PlaneLayout {
     pub fn new(p: &RenderParams, passes: &[PlanePass], capacity: &[u64]) -> Self {
         let mut uploaded: Vec<(Arc<MaskPlane>, PlaneInfo)> = Vec::new();
         let mut len = 0;
-        for plane in p.masks.iter().flat_map(|m| &m.components).filter_map(|c| c.plane.as_ref()) {
+        let mask_planes = p.masks.iter().flat_map(|m| &m.components).filter_map(|c| c.plane.as_ref());
+        for plane in mask_planes.chain(p.background.as_ref().map(|bg| &bg.subject)) {
             if uploaded.iter().all(|(known, _)| known.id() != plane.id()) {
                 let info = PlaneInfo::whole(len, plane.width(), plane.height(), 1);
                 len += info.len();

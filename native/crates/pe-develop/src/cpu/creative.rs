@@ -1,24 +1,14 @@
 //! Creative stage: port of the light buffers (`lightBuffers`) and of `creativeStage` in
 //! `pipeline/creative.ts`. Input/output encoded; the looks themselves work in linear light.
 
-use super::filters::{blur_plan, gaussian_blur_plane, reduced_size, Plane, ReducedPlane};
-use super::{par_map, RgbImage};
+use super::filters::BlurredChannels;
+use super::RgbImage;
 use crate::color::{decode, encode, luma, smoothstep, Vec3};
 use crate::creative::{CreativeParams, LightSet, LightSpec, Spread, FLARE_COLOR, HALATION_COLOR, TILT_RAMP};
 use crate::params::RenderParams;
 
-/// Linear light blurred at reduced resolution: one plane per colour channel. Like the TypeScript
-/// Float32Arrays the planes hold f32 values.
-pub struct LightBuffer {
-    pub channels: [ReducedPlane; 3],
-}
-
-impl LightBuffer {
-    /// Bilinear RGB read at full-resolution pixel (x, y) (`sampleLight`).
-    pub fn at(&self, x: u32, y: u32) -> Vec3 {
-        self.channels.each_ref().map(|c| c.at(x as f64, y as f64))
-    }
-}
+/// Linear light blurred at reduced resolution, RGB.
+pub type LightBuffer = BlurredChannels<3>;
 
 /// The light buffers of a render; None where a look is off.
 pub type LightBuffers = LightSet<Option<LightBuffer>>;
@@ -37,26 +27,7 @@ fn spread_source(lin: Vec3, spread: Spread, glow_threshold: f64) -> Vec3 {
 /// linear light, averaged over factor × factor blocks, then blurred (separable Gaussian,
 /// edge-clamped, the same blur as the luma planes).
 pub fn light_buffer(img: &RgbImage, spec: LightSpec, glow_threshold: f64) -> LightBuffer {
-    let (factor, sigma) = blur_plan(spec.sigma);
-    let (w, h) = reduced_size(img.width, img.height, factor);
-    let blocks = par_map::<3>(w, h, |bx, by| {
-        let (mut sum, mut n) = ([0.0; 3], 0.0);
-        for y in by * factor..((by + 1) * factor).min(img.height) {
-            for x in bx * factor..((bx + 1) * factor).min(img.width) {
-                let s = spread_source(img.pixel(x, y).map(decode), spec.spread, glow_threshold);
-                for c in 0..3 {
-                    sum[c] += s[c];
-                }
-                n += 1.0;
-            }
-        }
-        sum.map(|s| (s / n) as f32)
-    });
-    let channels = std::array::from_fn(|c| {
-        let plane = Plane { width: w, height: h, data: blocks.iter().skip(c).step_by(3).copied().collect() };
-        ReducedPlane { plane: gaussian_blur_plane(&plane, sigma), factor }
-    });
-    LightBuffer { channels }
+    BlurredChannels::new(img.width, img.height, spec.sigma, |x, y| spread_source(img.pixel(x, y).map(decode), spec.spread, glow_threshold))
 }
 
 /// The light buffers the looks of `p` need, made from the image that leaves the masks stage.

@@ -24,6 +24,15 @@ fn every_golden_case_matches() {
         println!("{:<28} encoded max diff {de:.2e}  sRGB max diff {ds:.2e}", case.name);
         assert!(de <= TOLERANCE, "{}: encoded value {ie} differs by {de} (rust {} vs ts {})", case.name, out.encoded[ie], case.encoded[ie]);
         assert!(ds <= TOLERANCE, "{}: sRGB value {is} differs by {ds} (rust {} vs ts {})", case.name, out.output[is], case.srgb[is]);
+        match (&out.alpha, &case.alpha) {
+            (Some(got), Some(want)) => {
+                let (da, ia) = common::max_diff(got, want);
+                println!("{:<28} alpha max diff {da:.2e}", "");
+                assert!(da <= TOLERANCE, "{}: alpha {ia} differs by {da}", case.name);
+            }
+            (None, None) => {}
+            _ => panic!("{}: alpha {} in Rust, {} in TypeScript", case.name, out.alpha.is_some(), case.alpha.is_some()),
+        }
     }
 }
 

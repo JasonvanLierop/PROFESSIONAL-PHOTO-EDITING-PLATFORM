@@ -119,10 +119,10 @@ mod tests {
     #[test]
     fn names_every_setting_it_cannot_do() {
         let ai_mask = json!([{ "components": [{ "type": "ai", "target": "sky" }], "adjust": { "exposure": 1 } }]);
-        let develop = json!({ "masks": ai_mask, "retouch": [{ "kind": "heal" }] });
+        let develop = json!({ "masks": ai_mask, "background": { "mode": "remove" }, "retouch": [{ "kind": "heal" }] });
         let export = json!({ "watermark": { "enabled": true, "text": "© me" } });
         let unsupported = ExportRequest::parse(develop, export, json!({})).unwrap_err();
-        assert_eq!(unsupported, ["retouch", "masks.0.components.0", "export.watermark"]);
+        assert_eq!(unsupported, ["masks.0.components.0", "background.mode", "export.watermark"]);
 
         // The browser's "original" format is a copy, not an export; unreadable metadata is not dropped either.
         let unsupported = ExportRequest::parse(json!({}), json!({ "format": "original" }), json!({ "iso": "high" })).unwrap_err();

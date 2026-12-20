@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::masks::settings::{sanitize_masks, ComponentShape, Mask};
 use crate::masks::{missing_ai_planes, AiPlanes};
 use crate::profiles::is_known_profile;
+use crate::retouch::{sanitize_retouch, RetouchSpot, SpotKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CurvePoint {
@@ -484,6 +485,63 @@ impl Default for Crop {
     }
 }
 
+/// What happens behind the AI-selected subject (see background.rs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundMode {
+    #[default]
+    Keep,
+    /// Transparent background.
+    Remove,
+    /// A plain colour behind the subject.
+    Color,
+    /// The background blurred.
+    Blur,
+    /// A mode this port does not know; validation turns it into `Keep`, as the web app does.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The AI selections a background replacement can keep in front.
+pub const BACKGROUND_SUBJECTS: [&str; 2] = ["subject", "person"];
+
+/// Background removal or replacement behind an AI selection, applied after every other stage.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Background {
+    pub mode: BackgroundMode,
+    /// The AI target kept in front (BACKGROUND_SUBJECTS).
+    pub subject: String,
+    /// Replacement colour for `Color`, sRGB "#rrggbb".
+    pub color: String,
+    /// 0..100, strength of the blur for `Blur`.
+    pub blur: f64,
+}
+
+impl Default for Background {
+    fn default() -> Self {
+        Background { mode: BackgroundMode::Keep, subject: "subject".into(), color: "#ffffff".into(), blur: 50.0 }
+    }
+}
+
+/// True for an sRGB colour written "#rrggbb" (`isHexColor`).
+pub fn is_hex_color(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl Background {
+    /// Like the web app's validation: unknown choices become the defaults, the blur is clamped.
+    fn sanitized(&self) -> Background {
+        let default = Background::default();
+        Background {
+            mode: if self.mode == BackgroundMode::Unknown { BackgroundMode::Keep } else { self.mode },
+            subject: if BACKGROUND_SUBJECTS.contains(&self.subject.as_str()) { self.subject.clone() } else { default.subject },
+            color: if is_hex_color(&self.color) { self.color.clone() } else { default.color },
+            blur: clamp_or_zero(self.blur, 0.0, 100.0),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DevelopSettings {
@@ -506,6 +564,9 @@ pub struct DevelopSettings {
     pub crop: Crop,
     /// Local adjustments, applied in order (see masks/).
     pub masks: Vec<Mask>,
+    pub background: Background,
+    /// Spot healing, cloning, removal and red-eye correction, applied in order (see retouch/).
+    pub retouch: Vec<RetouchSpot>,
 }
 
 impl Default for DevelopSettings {
@@ -529,7 +590,19 @@ impl Default for DevelopSettings {
             geometry: Geometry::default(),
             crop: Crop::default(),
             masks: Vec::new(),
+            background: Background::default(),
+            retouch: Vec::new(),
         }
+    }
+}
+
+/// `v` clamped into `min..=max`; `fallback` when it is not finite (`num` in masks.ts and
+/// retouch.ts).
+pub(crate) fn num(v: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(min, max)
+    } else {
+        fallback
     }
 }
 
@@ -550,8 +623,9 @@ fn clamp_all<'a>(values: impl IntoIterator<Item = &'a mut f64>, min: f64, max: f
 impl DevelopSettings {
     /// Clamps every slider into its valid range (the RANGES table in settings.ts; non-finite
     /// values become 0, as in `clampSettings`). Point colours are not sliders and stay as they are.
-    /// Masks are validated like the web app validates them on load (`sanitizeMasks`): settings can
-    /// come from untrusted files, and the brush budget bounds the rasterisation work.
+    /// Masks and retouch spots are validated like the web app validates them on load
+    /// (`sanitizeMasks`, `sanitizeRetouch`): settings can come from untrusted files, and the
+    /// budgets bound the rendering work.
     pub fn clamped(&self) -> DevelopSettings {
         let mut s = self.clone();
         s.profile_amount = clamp_or_zero(s.profile_amount, 0.0, 200.0);
@@ -627,6 +701,8 @@ impl DevelopSettings {
         clamp_all([&mut c.left, &mut c.top, &mut c.right, &mut c.bottom], 0.0, 1.0);
         c.angle = clamp_or_zero(c.angle, -45.0, 45.0);
         s.masks = sanitize_masks(&s.masks);
+        s.background = s.background.sanitized();
+        s.retouch = sanitize_retouch(&s.retouch);
         s
     }
 }
@@ -635,8 +711,8 @@ impl DevelopSettings {
 const WEB_DEFAULTS: &str = include_str!("../tests/golden/default-settings.json");
 
 /// Settings (dotted paths) this port renders completely. Everything else must be at its
-/// default value; `profile` and `masks` are checked separately below.
-const SUPPORTED_PATHS: [&str; 18] = [
+/// default value; `profile`, `masks`, `background` and `retouch` are checked separately below.
+const SUPPORTED_PATHS: [&str; 20] = [
     "profile",
     "profileAmount",
     // Automatic white balance and auto CA use measurements of the source (see auto.rs).
@@ -657,13 +733,18 @@ const SUPPORTED_PATHS: [&str; 18] = [
     "crop",
     // Except AI selections without a plane and unknown component types (checked below).
     "masks",
+    // Except an unknown mode or subject, and a replacement without its AI plane (checked below).
+    "background",
+    // Except spots of unknown kinds (checked below).
+    "retouch",
 ];
 
 /// Dotted paths of settings that differ from the web app's defaults but are not rendered by
-/// this port yet (for example `retouch`), plus settings it renders only in part: a profile it
-/// does not know, mask components of an unknown type, and AI mask components
-/// (`masks.2.components.0`) whose selection plane is not in `ai_planes` (the render leaves those
-/// masks out).
+/// this port, plus settings it renders only in part: a profile it does not know, mask components
+/// and retouch spots (`retouch.3`) of an unknown type, AI mask components (`masks.2.components.0`)
+/// whose selection plane is not in `ai_planes` (the render leaves those masks out), and a
+/// background replacement (`background.mode`) whose subject plane is not there (the render keeps
+/// the background).
 pub fn unsupported_settings(settings: &Value, ai_planes: &AiPlanes) -> Vec<String> {
     let defaults: Value = serde_json::from_str(WEB_DEFAULTS).expect("embedded defaults are valid JSON");
     let mut out = Vec::new();
@@ -693,6 +774,36 @@ pub fn unsupported_settings(settings: &Value, ai_planes: &AiPlanes) -> Vec<Strin
             }
             Err(_) => out.push("masks".into()),
         }
+    }
+    if let Some(background) = settings.get("background") {
+        match serde_json::from_value::<Background>(background.clone()) {
+            Ok(bg) => out.extend(unsupported_background(&bg, ai_planes)),
+            Err(_) => out.push("background".into()),
+        }
+    }
+    if let Some(retouch) = settings.get("retouch") {
+        match serde_json::from_value::<Vec<RetouchSpot>>(retouch.clone()) {
+            // The web app drops spots of unknown kinds too, but a newer one may know them.
+            Ok(spots) => out.extend(spots.iter().enumerate().filter(|(_, s)| s.kind == SpotKind::Unknown).map(|(i, _)| format!("retouch.{i}"))),
+            Err(_) => out.push("retouch".into()),
+        }
+    }
+    out
+}
+
+/// What of a background replacement this port cannot render: an unknown mode or subject (a newer
+/// web app may know it), or the subject's AI plane missing.
+fn unsupported_background(bg: &Background, ai_planes: &AiPlanes) -> Vec<String> {
+    let mut out = Vec::new();
+    if bg.mode == BackgroundMode::Keep {
+        return out;
+    }
+    if !BACKGROUND_SUBJECTS.contains(&bg.subject.as_str()) {
+        out.push("background.subject".into());
+    }
+    let clean = bg.sanitized();
+    if bg.mode == BackgroundMode::Unknown || ai_planes.get(&clean.subject).is_none() {
+        out.push("background.mode".into());
     }
     out
 }
@@ -748,7 +859,7 @@ mod tests {
         v["geometry"]["vertical"] = 30.into();
         v["creative"]["glow"]["amount"] = 40.into();
         v["creative"]["tiltShift"]["angle"] = 90.into();
-        v["retouch"] = serde_json::json!([{ "x": 0.5 }]);
+        v["retouch"] = serde_json::json!([{ "kind": "heal", "x": 0.5 }]);
         v["background"]["mode"] = "blur".into();
         v["profile"] = "my-own-profile".into();
         v["whiteBalance"]["mode"] = "auto".into();
@@ -761,12 +872,43 @@ mod tests {
         ]);
         let mut list = unsupported_settings(&v, &AiPlanes::default());
         list.sort();
-        assert_eq!(list, ["background.mode", "masks.0.components.1", "masks.1.components.0", "profile", "retouch"]);
+        // The background replacement waits for its AI plane like a mask does.
+        assert_eq!(list, ["background.mode", "masks.0.components.1", "masks.1.components.0", "profile"]);
+        let plane = || std::sync::Arc::new(crate::masks::MaskPlane::new(1, 1, vec![1.0]).unwrap());
         let mut ai = AiPlanes::default();
-        ai.insert("sky", std::sync::Arc::new(crate::masks::MaskPlane::new(1, 1, vec![1.0]).unwrap()));
-        assert!(!unsupported_settings(&v, &ai).contains(&"masks.0.components.1".to_string()));
+        ai.insert("sky", plane());
+        ai.insert("subject", plane());
+        let list = unsupported_settings(&v, &ai);
+        assert!(!list.contains(&"masks.0.components.1".to_string()) && !list.contains(&"background.mode".to_string()));
         v["masks"] = serde_json::json!({ "not": "a list" });
         assert!(unsupported_settings(&v, &ai).contains(&"masks".to_string()));
+    }
+
+    #[test]
+    fn reports_what_a_newer_web_app_may_know() {
+        let mut v: Value = serde_json::from_str(WEB_DEFAULTS).unwrap();
+        let mut ai = AiPlanes::default();
+        ai.insert("person", std::sync::Arc::new(crate::masks::MaskPlane::new(1, 1, vec![1.0]).unwrap()));
+        v["retouch"] = serde_json::json!([{ "kind": "heal" }, { "kind": "hologram" }, { "kind": "redEye", "x": 0.2 }]);
+        v["background"] = serde_json::json!({ "mode": "blur", "subject": "person" });
+        assert_eq!(unsupported_settings(&v, &ai), ["retouch.1"]);
+        v["background"] = serde_json::json!({ "mode": "stars", "subject": "pets" });
+        assert_eq!(unsupported_settings(&v, &ai), ["background.subject", "background.mode", "retouch.1"]);
+        // Kept backgrounds need nothing, whatever their other fields say.
+        v["background"] = serde_json::json!({ "mode": "keep", "subject": "pets", "color": "red" });
+        v["retouch"] = serde_json::json!({ "not": "a list" });
+        assert_eq!(unsupported_settings(&v, &ai), ["retouch"]);
+    }
+
+    #[test]
+    fn background_choices_are_validated() {
+        let s = DevelopSettings {
+            background: Background { mode: BackgroundMode::Unknown, subject: "pets".into(), color: "#12345".into(), blur: 300.0 },
+            ..Default::default()
+        };
+        assert_eq!(s.clamped().background, Background { blur: 100.0, ..Background::default() });
+        let blue = Background { mode: BackgroundMode::Color, subject: "person".into(), color: "#00aAfF".into(), blur: f64::NAN };
+        assert_eq!(blue.sanitized(), Background { blur: 0.0, ..blue.clone() });
     }
 
     #[test]

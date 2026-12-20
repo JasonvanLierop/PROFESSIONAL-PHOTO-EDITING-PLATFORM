@@ -44,12 +44,7 @@ fn light_downsample(@builtin(global_invocation_id) id: vec3<u32>) {
 // Bilinear RGB read of a light buffer at image pixel `pixel`.
 fn light_at(d: PlaneInfo, pixel: vec2<u32>) -> vec3<f32> {
     let p = vec2<f32>(pixel);
-    let n = d.width * d.height;
-    var g = d;
-    g.offset = d.offset + n;
-    var b = d;
-    b.offset = d.offset + 2u * n;
-    return vec3<f32>(plane_at(d, p.x, p.y), plane_at(g, p.x, p.y), plane_at(b, p.x, p.y));
+    return vec3<f32>(plane_at(d, p.x, p.y), plane_at(plane_channel(d, 1u), p.x, p.y), plane_at(plane_channel(d, 2u), p.x, p.y));
 }
 
 fn creative_stage(input: vec3<f32>, pixel: vec2<u32>) -> vec3<f32> {

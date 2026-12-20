@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::settings::clamp_or_zero;
+use crate::settings::{clamp_or_zero, num};
 
 pub const MAX_MASKS: usize = 16;
 pub const MAX_COMPONENTS: usize = 16;
@@ -260,15 +260,6 @@ impl Mask {
     /// True when the mask changes something (`isMaskActive`).
     pub fn is_active(&self) -> bool {
         self.visible && self.opacity > 0.0 && !self.components.is_empty() && !self.adjust.is_zero()
-    }
-}
-
-/// `v` clamped into `min..=max`; `fallback` when it is not finite (`num` in masks.ts).
-fn num(v: f64, min: f64, max: f64, fallback: f64) -> f64 {
-    if v.is_finite() {
-        v.clamp(min, max)
-    } else {
-        fallback
     }
 }
 

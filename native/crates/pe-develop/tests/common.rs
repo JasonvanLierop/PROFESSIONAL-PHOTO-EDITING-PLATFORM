@@ -8,6 +8,7 @@ use std::sync::Arc;
 use pe_develop::auto::LateralCa;
 use pe_develop::masks::{AiPlanes, MaskPlane};
 use pe_develop::params::RenderContext;
+use pe_develop::retouch::RetouchSpot;
 use pe_develop::settings::{unsupported_settings, DevelopSettings};
 use pe_develop::LinearImage;
 use serde::Deserialize;
@@ -40,6 +41,9 @@ pub struct GoldenCase {
     pub height: u32,
     pub encoded: Vec<f32>,
     pub srgb: Vec<f32>,
+    /// Straight alpha per pixel where the background is removed; absent when opaque.
+    #[serde(default)]
+    pub alpha: Option<Vec<f32>>,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +65,28 @@ pub struct Golden {
     /// `images`).
     pub auto: Vec<GoldenAuto>,
     pub filters: FilterGolden,
+    pub retouch: Vec<GoldenRetouch>,
+}
+
+/// Retouch spots drawn on a larger image (see `retouchImage` in develop.golden.ts), and the
+/// pixels of each spot's rectangle afterwards.
+#[derive(Deserialize)]
+pub struct GoldenRetouch {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub spots: Vec<RetouchSpot>,
+    pub regions: Vec<GoldenRegion>,
+}
+
+/// RGB of the pixels x0..x1 × y0..y1 of an image.
+#[derive(Deserialize)]
+pub struct GoldenRegion {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+    pub rgb: Vec<f32>,
 }
 
 /// Linear RGB, 3 floats per pixel.
@@ -106,6 +132,22 @@ pub struct FilterGolden {
     pub proxy: GoldenProxy,
     #[serde(rename = "lightBuffers")]
     pub light_buffers: Vec<GoldenLightBuffer>,
+    /// Synthetic subject coverage per pixel of the filter image.
+    pub coverage: Vec<f32>,
+    #[serde(rename = "backgroundBuffers")]
+    pub background_buffers: Vec<GoldenBackgroundBuffer>,
+}
+
+/// A background estimate (`backgroundBuffer` in background.ts) and bilinear reads of it at
+/// full-resolution pixels: `[x, y, r, g, b, weight]`.
+#[derive(Deserialize)]
+pub struct GoldenBackgroundBuffer {
+    pub sigma: f64,
+    pub factor: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<f32>,
+    pub samples: Vec<[f64; 6]>,
 }
 
 /// A light buffer of the creative looks (`lightBuffer` in creative.ts) and bilinear reads of it
@@ -165,19 +207,35 @@ pub fn load() -> Golden {
 }
 
 impl Golden {
-    /// The filter test image: shuffled pixels of the test photo (`filterImage` in
-    /// develop.golden.ts), as linear RGBA.
-    pub fn filter_image(&self) -> LinearImage {
-        let (fw, fh) = (self.filters.width, self.filters.height);
-        let mut data = Vec::with_capacity((fw * fh * 4) as usize);
-        for y in 0..fh {
-            for x in 0..fw {
+    /// Shuffled pixels of the test photo (`shuffledImage` in develop.golden.ts), as linear RGBA.
+    pub fn shuffled_image(&self, width: u32, height: u32) -> LinearImage {
+        let mut data = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            for x in 0..width {
                 let (sx, sy) = ((x * 5 + y) % self.width, (y * 7) % self.height);
                 let i = ((sy * self.width + sx) * 3) as usize;
                 data.extend_from_slice(&[self.input[i], self.input[i + 1], self.input[i + 2], 1.0]);
             }
         }
-        LinearImage { width: fw, height: fh, data }
+        LinearImage { width, height, data }
+    }
+
+    /// The filter test image (`filterImage` in develop.golden.ts).
+    pub fn filter_image(&self) -> LinearImage {
+        self.shuffled_image(self.filters.width, self.filters.height)
+    }
+
+    /// The image of a retouch case: shuffled pixels with a brightness ramp across
+    /// (`retouchImage` in develop.golden.ts).
+    pub fn retouch_image(&self, width: u32, height: u32) -> LinearImage {
+        let mut img = self.shuffled_image(width, height);
+        for (i, px) in img.data.chunks_exact_mut(4).enumerate() {
+            let gain = 0.6 + (0.4 * (i % width as usize) as f64) / width as f64;
+            for v in &mut px[..3] {
+                *v = (*v as f64 * gain) as f32;
+            }
+        }
+        img
     }
 
     /// The test photo as linear RGBA.

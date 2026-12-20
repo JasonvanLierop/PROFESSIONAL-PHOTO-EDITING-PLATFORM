@@ -132,6 +132,46 @@ pub fn blurred_luma(img: &RgbImage, sigma: f64) -> ReducedPlane {
     ReducedPlane { plane: gaussian_blur_plane(&downsample_luma(img, factor), sigma), factor }
 }
 
+/// `C` values per pixel blurred at reduced resolution, one plane per channel: the light buffers
+/// of the creative looks and the background estimates (`blurBuffer`, which blurs the channels
+/// of a buffer one by one like this).
+pub struct BlurredChannels<const C: usize> {
+    pub channels: [ReducedPlane; C],
+}
+
+impl<const C: usize> BlurredChannels<C> {
+    /// Averages `value(x, y)` (f64 sums, stored as f32) over the factor × factor blocks of a
+    /// `width` × `height` image, then blurs every channel like the luma planes: the plan of a
+    /// blur of `sigma` full-resolution pixels.
+    pub fn new(width: u32, height: u32, sigma: f64, value: impl Fn(u32, u32) -> [f64; C] + Sync) -> Self {
+        let (factor, sigma) = blur_plan(sigma);
+        let (w, h) = reduced_size(width, height, factor);
+        let blocks = par_map::<C>(w, h, |bx, by| {
+            let (mut sum, mut n) = ([0.0; C], 0.0);
+            for y in by * factor..((by + 1) * factor).min(height) {
+                for x in bx * factor..((bx + 1) * factor).min(width) {
+                    let v = value(x, y);
+                    for c in 0..C {
+                        sum[c] += v[c];
+                    }
+                    n += 1.0;
+                }
+            }
+            sum.map(|s| (s / n) as f32)
+        });
+        let channels = std::array::from_fn(|c| {
+            let plane = Plane { width: w, height: h, data: blocks.iter().skip(c).step_by(C).copied().collect() };
+            ReducedPlane { plane: gaussian_blur_plane(&plane, sigma), factor }
+        });
+        BlurredChannels { channels }
+    }
+
+    /// Bilinear read at full-resolution pixel (x, y) (`sampleLight`, `sampleBuffer`).
+    pub fn at(&self, x: u32, y: u32) -> [f64; C] {
+        self.channels.each_ref().map(|c| c.at(x as f64, y as f64))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

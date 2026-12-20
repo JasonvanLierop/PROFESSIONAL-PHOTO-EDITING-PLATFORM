@@ -36,6 +36,14 @@ fn plane_at(d: PlaneInfo, x: f32, y: f32) -> f32 {
     return plane_sample(d, (x + 0.5) / f - f32(d.origin.x), (y + 0.5) / f - f32(d.origin.y));
 }
 
+// Channel `c` of a plane of several channels stored one after another (light buffers,
+// background estimates).
+fn plane_channel(d: PlaneInfo, c: u32) -> PlaneInfo {
+    var p = d;
+    p.offset = d.offset + c * d.width * d.height;
+    return p;
+}
+
 // Central-difference gradient magnitude of a plane at image pixel (x, y).
 fn edge_strength(d: PlaneInfo, x: f32, y: f32) -> f32 {
     let gx = plane_at(d, x + 1.0, y) - plane_at(d, x - 1.0, y);

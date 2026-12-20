@@ -5,15 +5,19 @@
 
 mod common;
 
-use pe_develop::color::ColorSpace;
-use pe_develop::cpu::render_cpu;
 use std::sync::Arc;
+use std::time::Instant;
+
+use pe_develop::background::Replacement;
+use pe_develop::color::ColorSpace;
+use pe_develop::cpu::{render_cpu, CpuOutput};
 
 use pe_develop::geometry::GeometryParams;
 use pe_develop::gpu::GpuRenderer;
 use pe_develop::masks::MaskPlane;
 use pe_develop::params::{build_render_params, RenderContext};
-use pe_develop::settings::DevelopSettings;
+use pe_develop::retouch::{RetouchPatcher, RetouchSpot, SpotKind};
+use pe_develop::settings::{BackgroundMode, DevelopSettings};
 use pe_develop::LinearImage;
 
 /// GPU maths is f32 (pow, divisions); the CPU uses f64 and rounds to f32 between stages.
@@ -36,6 +40,11 @@ const RESAMPLED_TOLERANCE: f32 = AMPLIFIED_TOLERANCE;
 /// blur passes amplify further. Measured: at most 6.7e-4 (sRGB; encoded 1.4e-4 without and
 /// 3.8e-4 with every blur pass), a sixth of an 8-bit step (asserted too).
 const LARGE_RESAMPLED_TOLERANCE: f32 = 1e-3;
+/// Where the background is removed, a pixel on a soft edge is its subject part divided by its
+/// coverage (down to 1e-3), and the subject part is a difference of nearly equal colours (the
+/// pixel and the old background): f32 rounding grows by the inverse coverage. Measured: 2.4e-5
+/// on the golden photo (coverage down to 0.02), 6.3e-6 on the 1200 × 800 image.
+const REMOVED_TOLERANCE: f32 = AMPLIFIED_TOLERANCE;
 
 fn renderer() -> Option<GpuRenderer> {
     match GpuRenderer::new() {
@@ -60,22 +69,46 @@ fn gpu_matches_cpu_on_every_golden_case() {
         let cpu = render_cpu(&image, &params, ColorSpace::Srgb);
         let out = gpu.render(&params, ColorSpace::Srgb, true).unwrap();
         assert_eq!((out.width, out.height), (cpu.width, cpu.height), "{}: output size", case.name);
-        let tolerance = if params.geometry.is_identity() { FLOAT_TOLERANCE } else { RESAMPLED_TOLERANCE };
+        let removed = params.background.as_ref().is_some_and(|bg| bg.replacement == Replacement::Remove);
+        let tolerance = match (removed, params.geometry.is_identity()) {
+            (true, _) => REMOVED_TOLERANCE,
+            (false, true) => FLOAT_TOLERANCE,
+            (false, false) => RESAMPLED_TOLERANCE,
+        };
         let (de, ie) = common::max_diff(&out.encoded, &cpu.encoded);
         let (ds, _) = common::max_diff(&out.output, &cpu.output);
         println!("{:<28} encoded max diff {de:.2e}  sRGB max diff {ds:.2e}", case.name);
         assert!(de <= tolerance, "{}: encoded value {ie} differs by {de} (gpu {} vs cpu {})", case.name, out.encoded[ie], cpu.encoded[ie]);
         assert!(ds <= tolerance, "{}: sRGB differs by {ds}", case.name);
-        assert_bytes_match(&case.name, &out.rgba8, &cpu.output);
+        let da = assert_alpha_matches(&case.name, out.alpha.as_deref(), cpu.alpha.as_deref(), tolerance);
+        if cpu.alpha.is_some() {
+            println!("{:<28} alpha max diff {da:.2e}", "");
+        }
+        assert_bytes_match(&case.name, &out.rgba8, &cpu);
     }
 }
 
-/// The 8-bit display output is the CPU float output rounded (±1 for values on a rounding edge).
-fn assert_bytes_match(name: &str, rgba8: &[u8], cpu_output: &[f32]) {
+/// The 8-bit display output is the CPU float output rounded (±1 for values on a rounding edge),
+/// alpha included.
+fn assert_bytes_match(name: &str, rgba8: &[u8], cpu: &CpuOutput) {
     for (i, &byte) in rgba8.iter().enumerate() {
         let (px, c) = (i / 4, i % 4);
-        let expected = if c == 3 { 255.0 } else { (cpu_output[px * 3 + c] * 255.0).round() };
+        let value = if c == 3 { cpu.alpha.as_ref().map_or(1.0, |a| a[px]) } else { cpu.output[px * 3 + c] };
+        let expected = (value * 255.0).round();
         assert!((byte as f32 - expected).abs() <= 1.0, "{name}: byte {i} is {byte}, expected {expected}");
+    }
+}
+
+/// Float alpha: on the GPU exactly where the CPU has it, and within `tolerance`.
+fn assert_alpha_matches(name: &str, gpu: Option<&[f32]>, cpu: Option<&[f32]>, tolerance: f32) -> f32 {
+    match (gpu, cpu) {
+        (Some(g), Some(c)) => {
+            let (d, i) = common::max_diff(g, c);
+            assert!(d <= tolerance, "{name}: alpha {i} differs by {d} (gpu {} vs cpu {})", g[i], c[i]);
+            d
+        }
+        (None, None) => 0.0,
+        _ => panic!("{name}: alpha on the GPU {}, on the CPU {}", gpu.is_some(), cpu.is_some()),
     }
 }
 
@@ -126,7 +159,7 @@ fn gpu_matches_cpu_with_downsampled_planes() {
         println!("{name}: encoded max diff {de:.2e}  sRGB max diff {ds:.2e}");
         assert!(de <= AMPLIFIED_TOLERANCE, "{name}: encoded value {ie} differs by {de} (gpu {} vs cpu {})", out.encoded[ie], cpu.encoded[ie]);
         assert!(ds <= AMPLIFIED_TOLERANCE, "{name}: sRGB differs by {ds}");
-        assert_bytes_match(name, &out.rgba8, &cpu.output);
+        assert_bytes_match(name, &out.rgba8, &cpu);
     }
 }
 
@@ -172,7 +205,7 @@ fn gpu_matches_cpu_with_geometry_on_a_larger_image() {
         println!("{name} ({} × {}): encoded max diff {de:.2e}  sRGB max diff {ds:.2e}", out.width, out.height);
         assert!(de <= LARGE_RESAMPLED_TOLERANCE, "{name}: encoded value {ie} differs by {de} (gpu {} vs cpu {})", out.encoded[ie], cpu.encoded[ie]);
         assert!(ds <= LARGE_RESAMPLED_TOLERANCE, "{name}: sRGB differs by {ds}");
-        assert_bytes_match(name, &out.rgba8, &cpu.output);
+        assert_bytes_match(name, &out.rgba8, &cpu);
     }
 }
 
@@ -238,8 +271,96 @@ fn gpu_matches_cpu_with_masks_on_a_larger_image() {
         println!("{name}: encoded max diff {de:.2e}  sRGB max diff {ds:.2e}");
         assert!(de <= tolerance, "{name}: encoded value {ie} differs by {de} (gpu {} vs cpu {})", out.encoded[ie], cpu.encoded[ie]);
         assert!(ds <= tolerance, "{name}: sRGB differs by {ds}");
-        assert_bytes_match(name, &out.rgba8, &cpu.output);
+        assert_bytes_match(name, &out.rgba8, &cpu);
     }
+}
+
+/// A retouch spot (validated with the render parameters, like the web app's).
+fn spot(kind: SpotKind, x: f64, y: f64, radius: f64, sx: f64, sy: f64) -> RetouchSpot {
+    RetouchSpot { id: format!("{kind:?} at {x}, {y}"), kind, x, y, radius, sx, sy, ..RetouchSpot::default() }
+}
+
+/// Spots of every kind as an editor places them, overlapping and at the edges.
+fn spots() -> Vec<RetouchSpot> {
+    use SpotKind::*;
+    vec![
+        spot(Heal, 0.3, 0.4, 0.03, 0.5, 0.62),
+        spot(Clone, 0.62, 0.3, 0.025, 0.2, 0.8),
+        spot(Remove, 0.45, 0.55, 0.02, 0.45, 0.55),
+        spot(Heal, 0.47, 0.56, 0.015, 0.7, 0.5),
+        spot(RedEye, 0.8, 0.7, 0.04, 0.8, 0.7),
+        spot(Heal, 0.0, 1.0, 0.05, 0.9, 0.1),
+        spot(Remove, 1.0, 0.2, 0.02, 1.0, 0.2),
+    ]
+}
+
+/// The subject's AI selection: a soft disc, at a resolution of its own.
+fn subject_plane() -> Arc<MaskPlane> {
+    let (w, h) = (300, 200);
+    let data = (0..w * h).map(|i| (1.8 - 4.0 * ((i % w) as f32 / w as f32 - 0.5).hypot((i / w) as f32 / h as f32 - 0.55)).clamp(0.0, 1.0)).collect();
+    Arc::new(MaskPlane::new(w as u32, h as u32, data).unwrap())
+}
+
+fn with_background(mut settings: DevelopSettings, mode: BackgroundMode) -> DevelopSettings {
+    settings.background.mode = mode;
+    settings.background.color = "#2a6fdb".into();
+    settings.background.blur = 80.0;
+    settings
+}
+
+/// Retouching and background replacement on a larger image, rendered one after another as while
+/// editing: the GPU renderer keeps the retouched source and uploads only what changed.
+#[test]
+fn gpu_matches_cpu_with_retouch_and_background() {
+    let Some(mut gpu) = renderer() else { return };
+    let (w, h) = (1200, 800);
+    let image = detailed_image(w, h);
+    gpu.set_source(&image).unwrap();
+    let mut ctx = RenderContext::new(true, w, h);
+    ctx.ai_planes.insert("subject", subject_plane());
+    let retouched = DevelopSettings { retouch: spots(), ..DevelopSettings::default() };
+    let mut moved = retouched.clone();
+    moved.retouch[0].x = 0.33;
+    moved.retouch[2].y = 0.58;
+    moved.retouch[1].feather = 80.0;
+    moved.light.exposure = 0.4;
+    // Without dehaze, whose amplification (see AMPLIFIED_TOLERANCE) on the retouched content
+    // reaches 1.2e-3 here with or without the background stage.
+    let mut everything = with_background(blur_settings(), BackgroundMode::Blur);
+    everything.effects.dehaze = 0.0;
+    everything.retouch = moved.retouch.clone();
+    everything.crop.left = 0.06;
+    everything.crop.right = 0.95;
+    everything.crop.top = 0.05;
+    everything.crop.bottom = 0.92;
+    everything.crop.angle = 2.0;
+    let runs = [
+        ("retouch", retouched.clone(), FLOAT_TOLERANCE),
+        ("spots moved", moved.clone(), FLOAT_TOLERANCE),
+        ("background removed", with_background(moved.clone(), BackgroundMode::Remove), REMOVED_TOLERANCE),
+        ("background colour", with_background(moved.clone(), BackgroundMode::Color), FLOAT_TOLERANCE),
+        ("background blurred", with_background(moved, BackgroundMode::Blur), FLOAT_TOLERANCE),
+        ("background blurred + the other blur passes + crop", everything, LARGE_RESAMPLED_TOLERANCE),
+        ("spots removed", DevelopSettings::default(), FLOAT_TOLERANCE),
+    ];
+    for (name, settings, tolerance) in runs {
+        let params = build_render_params(&settings, &ctx);
+        assert!(params.ai_pending.is_empty());
+        let cpu = render_cpu(&image, &params, ColorSpace::Srgb);
+        let out = gpu.render(&params, ColorSpace::Srgb, true).unwrap();
+        let (de, ie) = common::max_diff(&out.encoded, &cpu.encoded);
+        let (ds, _) = common::max_diff(&out.output, &cpu.output);
+        let da = assert_alpha_matches(name, out.alpha.as_deref(), cpu.alpha.as_deref(), FLOAT_TOLERANCE);
+        println!("{name}: encoded max diff {de:.2e}  sRGB max diff {ds:.2e}  alpha max diff {da:.2e}");
+        assert!(de <= tolerance, "{name}: encoded value {ie} differs by {de} (gpu {} vs cpu {})", out.encoded[ie], cpu.encoded[ie]);
+        assert!(ds <= tolerance, "{name}: sRGB differs by {ds}");
+        assert_bytes_match(name, &out.rgba8, &cpu);
+    }
+    // Without spots the source on the GPU is the original again.
+    let plain = build_render_params(&DevelopSettings::default(), &ctx);
+    let mut fresh = renderer().expect("a GPU was found before");
+    fresh.set_source(&image).unwrap();
+    assert_eq!(gpu.render(&plain, ColorSpace::Srgb, true).unwrap().encoded, fresh.render(&plain, ColorSpace::Srgb, true).unwrap().encoded);
 }
 
 /// Every creative look at once, strong enough that each light buffer is blurred at reduced
@@ -299,7 +420,7 @@ fn gpu_matches_cpu_with_creative_looks_on_a_larger_image() {
         println!("{name}: encoded max diff {de:.2e}  sRGB max diff {ds:.2e}");
         assert!(de <= tolerance, "{name}: encoded value {ie} differs by {de} (gpu {} vs cpu {})", out.encoded[ie], cpu.encoded[ie]);
         assert!(ds <= tolerance, "{name}: sRGB differs by {ds}");
-        assert_bytes_match(name, &out.rgba8, &cpu.output);
+        assert_bytes_match(name, &out.rgba8, &cpu);
     }
 }
 
@@ -307,7 +428,8 @@ fn gpu_matches_cpu_with_creative_looks_on_a_larger_image() {
 /// and however the whole-image planes are made. The tiles are far smaller than the blurs, cut the
 /// planes' blocks anywhere and the source into bands, with every whole-image pass on: noise
 /// reduction, dehaze, clarity, texture, sharpening, masks with local clarity, the light buffers
-/// of the creative looks, on a rotated, distorted crop.
+/// of the creative looks, the background estimates, on a rotated, distorted crop of a retouched
+/// source (whose patches cross the bands).
 #[test]
 fn gpu_renders_in_tiles_like_in_one_piece() {
     let Some(mut gpu) = renderer() else { return };
@@ -327,6 +449,8 @@ fn gpu_renders_in_tiles_like_in_one_piece() {
     settings.crop.angle = 3.0;
     settings.optics.distortion = 20.0;
     settings.optics.ca_red_cyan = 40.0;
+    settings.retouch = spots();
+    let settings = with_background(settings, BackgroundMode::Blur);
     let params = build_render_params(&settings, &ctx);
     assert_inside_the_photo(&params.geometry);
     let cpu = render_cpu(&image, &params, ColorSpace::Srgb);
@@ -353,6 +477,16 @@ fn gpu_renders_in_tiles_like_in_one_piece() {
         assert!(dc <= LARGE_RESAMPLED_TOLERANCE, "{name}: encoded value {ic} differs from the CPU by {dc}");
         assert!(dcs <= LARGE_RESAMPLED_TOLERANCE, "{name}: sRGB differs from the CPU by {dcs}");
     }
+
+    // The alpha of a removed background, too.
+    let removed = build_render_params(&with_background(settings, BackgroundMode::Remove), &ctx);
+    let whole = gpu.render(&removed, ColorSpace::Srgb, true).unwrap();
+    let mut tiled = renderer().expect("a GPU was found before");
+    tiled.force_tiles(192, 4);
+    tiled.set_source(&image).unwrap();
+    let out = tiled.render(&removed, ColorSpace::Srgb, true).unwrap();
+    assert!(out.tiles > 1 && whole.alpha.is_some());
+    assert!(out.encoded == whole.encoded && out.alpha == whole.alpha && out.rgba8 == whole.rgba8, "background removed: tiles differ from one piece");
 }
 
 /// Median GPU time (compute incl. wait, read-back) of a few renders, after one warm-up render.
@@ -401,4 +535,75 @@ fn renders_a_preview_sized_image() {
         let ms = median_ms(&mut gpu, &settings, w, h);
         println!("  {name}: {ms:.1} ms (+{:.1} ms)", ms - base);
     }
+}
+
+/// Retouching while editing a 2560 px preview (the web app's preview size): 10 heal and 2 remove
+/// spots. A slider step must not draw the spots again, and a moved spot only its own patches.
+/// Prints wall-clock times of whole renders (GPU) and of the retouch update alone (CPU).
+#[test]
+fn retouch_follows_slider_steps_at_preview_size() {
+    let (w, h) = (2560u32, 1707u32);
+    let image = detailed_image(w, h);
+    let mut spots: Vec<RetouchSpot> = (0..10).map(|i| spot(SpotKind::Heal, 0.08 + 0.085 * i as f64, 0.3 + 0.04 * (i % 3) as f64, 0.012, 0.1 + 0.08 * i as f64, 0.75)).collect();
+    spots.push(spot(SpotKind::Remove, 0.3, 0.55, 0.015, 0.3, 0.55));
+    spots.push(spot(SpotKind::Remove, 0.7, 0.6, 0.02, 0.7, 0.6));
+    // Moves spot `i` a little: each update below changes one spot.
+    let nudge = |spots: &mut Vec<RetouchSpot>, i: usize| {
+        spots[i].x += 0.002;
+        spots.clone()
+    };
+    let median = |mut times: Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    };
+
+    // The retouch update alone, as the CPU preview and the GPU renderer run it.
+    let mut patcher = RetouchPatcher::default();
+    let timed = |patcher: &mut RetouchPatcher, spots: &[RetouchSpot]| {
+        let t = Instant::now();
+        let patches = patcher.update(&image, spots);
+        (t.elapsed().as_secs_f64() * 1e3, patches.len(), patcher.last_work())
+    };
+    let (first, n, work) = timed(&mut patcher, &spots);
+    println!("retouch update, {w} × {h}, 10 heal + 2 remove spots:");
+    println!("  first: {first:.1} ms ({n} patches, {} heal corrections, {} fills)", work.heal_corrections, work.fills);
+    let (step, n, _) = timed(&mut patcher, &spots);
+    println!("  slider step (same spots): {step:.3} ms ({n} patches)");
+    assert_eq!(n, 0);
+    let (mut heal_ms, mut remove_ms) = (Vec::new(), Vec::new());
+    let mut current = spots.clone();
+    for _ in 0..3 {
+        let (ms, _, work) = timed(&mut patcher, &nudge(&mut current, 4));
+        assert_eq!((work.heal_corrections, work.fills), (1, 0), "a moved heal spot redraws itself only");
+        heal_ms.push(ms);
+        let (ms, _, work) = timed(&mut patcher, &nudge(&mut current, 10));
+        assert_eq!((work.heal_corrections, work.fills), (0, 1), "a moved remove spot computes its fill again");
+        remove_ms.push(ms);
+    }
+    let (back, _, work) = timed(&mut patcher, &spots);
+    println!("  heal spot moved: {:.1} ms (median of 3)", median(heal_ms));
+    println!("  remove spot moved: {:.1} ms (median of 3)", median(remove_ms));
+    println!("  back to the first positions: {back:.1} ms ({} fills: remembered)", work.fills);
+
+    let Some(mut gpu) = renderer() else { return };
+    gpu.set_source(&image).unwrap();
+    let ctx = RenderContext::new(false, w, h);
+    let mut render = |retouch: &[RetouchSpot], exposure: f64| {
+        let mut s = DevelopSettings { retouch: retouch.to_vec(), ..DevelopSettings::default() };
+        s.light.exposure = exposure;
+        let params = build_render_params(&s, &ctx);
+        let t = Instant::now();
+        gpu.render(&params, ColorSpace::Srgb, false).unwrap();
+        t.elapsed().as_secs_f64() * 1e3
+    };
+    render(&[], 0.0);
+    let plain = median((0..3).map(|k| render(&[], 0.1 * k as f64)).collect());
+    let first = render(&spots, 0.0);
+    let steps = median((1..=3).map(|k| render(&spots, 0.1 * k as f64)).collect());
+    let mut current = spots.clone();
+    let heal = median((0..3).map(|_| render(&nudge(&mut current, 4), 0.3)).collect());
+    let remove = median((0..3).map(|_| render(&nudge(&mut current, 10), 0.3)).collect());
+    println!("GPU renders ({}), wall clock:", gpu.adapter_name());
+    println!("  no spots: {plain:.1} ms; first render with the spots: {first:.1} ms (reads the source back once)");
+    println!("  slider step: {steps:.1} ms; heal spot moved: {heal:.1} ms; remove spot moved: {remove:.1} ms (medians of 3)");
 }

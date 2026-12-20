@@ -10,7 +10,8 @@
 use crate::color::{luma, Vec3};
 use crate::cpu::dehaze::stats_proxy;
 use crate::settings::DevelopSettings;
-use crate::{js_hypot, LinearImage};
+use crate::js_math::js_hypot;
+use crate::LinearImage;
 
 /// The web app measures its Develop decode, at most this many pixels on the long side
 /// (DEVELOP_PREVIEW_SIZE in import/decode.ts); a larger source is measured on a block-averaged
