@@ -10,6 +10,7 @@ device, there is no server and nothing in it costs money.
 | `tauri.conf.json` | App name, window, Content Security Policy, bundle settings |
 | `src/lib.rs` | The app: opens the window, gives workers their Content Security Policy |
 | `src/commands.rs`, `src/engine.rs`, `src/export.rs` | The Rust photo engine's commands for the page (see below) |
+| `src/upload.rs` | Photos sent as base64 chunks, where the web view cannot send raw bytes (Android, below) |
 | `capabilities/main.json` | The only permissions: the engine's commands, for the main window |
 | `icons/` | App icons, generated from `public/icon-512.png` with `npm run tauri -- icon public/icon-512.png` (also writes the Android icons in `gen/android`) |
 | `gen/android/` | Android Studio project, made by `tauri android init` (Tauri CLI 2.13.1) and committed |
@@ -50,7 +51,7 @@ to `ipc://localhost/<command>` (macOS, Linux, iOS) or `http://ipc.localhost/<com
 Android). Tauri does not add these itself; without them every call silently falls back to the
 slower `postMessage` channel, which cannot carry raw bytes.
 
-**Permissions.** The page may call the photo engine's six commands and nothing else: `build.rs`
+**Permissions.** The page may call the photo engine's seven commands and nothing else: `build.rs`
 declares them, so Tauri generates an `allow-<command>` permission for each and refuses any command
 a capability does not grant (without that declaration, app commands would be open to every
 window). `capabilities/main.json` grants them to the `main` window; no core or plugin permission
@@ -61,19 +62,20 @@ with a feature that needs it.
 
 Inside the app, RAW files are decoded by the Rust core (`native/crates`: `pe-raw` with LibRaw
 0.23, `pe-develop`) instead of LibRaw compiled to WebAssembly. The page uses it through
-`src/lib/nativeEngine.ts`, which is `null` in a browser (and on Android, below), so the web build
-keeps its WebAssembly/WebGL path. Today it is wired into `decodeForDevelop`
+`src/lib/nativeEngine.ts`, which is `null` in a browser, so the web build keeps its
+WebAssembly/WebGL path. On Android the page uses it too (below). Today it is wired into `decodeForDevelop`
 (`src/modules/import/decode.ts`), the RAW decode for Develop and Auto Tone, into Develop's preview
 of RAW photos (`src/components/develop/nativePreview.ts`, below), and into `exportPhoto`
 (`src/modules/export/exportPhoto.ts`), which exports RAW photos in Rust (below).
 
 | Command | In | Out |
 | ------- | -- | --- |
-| `open_photo` | the photo's bytes as the raw request body; headers `x-photo-kind: raw\|image`, optional `x-max-size`, `x-keep-for-preview: 1` (Develop's photo, kept for `render_preview`) | JSON: id, full and preview size, camera, decode time |
+| `open_photo` | the photo's bytes as the raw request body (on Android: no body, the photo sent before with `upload_chunk`); headers `x-photo-kind: raw\|image`, optional `x-max-size`, `x-keep-for-preview: 1` (Develop's photo, kept for `render_preview`) | JSON: id, full and preview size, camera, decode time |
 | `preview_pixels` | – | raw bytes: the preview, linear Rec.2020 RGB `u16` (LibRaw's output format) |
 | `render_preview` | `{ photo, settings, downscale }`: the kept photo's id, the page's `DevelopSettings`, a whole factor 1–16 | raw bytes: width and height (`u32`), render time in ms (`f32`), little-endian, then RGBA8 sRGB at the preview size divided by `downscale`, GPU (wgpu) or CPU; or JSON: the settings it cannot do yet (nothing rendered) |
 | `prepare_export` | `{ develop, export, metadata }`: the page's `DevelopSettings`, `ExportSettings` and the photo's `PhotoMetadata` | JSON: the settings the Rust export cannot do yet (empty: kept for `export_photo`) |
-| `export_photo` | the photo's bytes as the raw body, `open_photo`'s headers (`x-max-size`: the long side to decode at) | raw bytes: the encoded file (JPEG/PNG/TIFF/WebP with ICC profile, EXIF, XMP) |
+| `export_photo` | the photo as for `open_photo`, `open_photo`'s headers (`x-max-size`: the long side to decode at) | raw bytes: the encoded file (JPEG/PNG/TIFF/WebP with ICC profile, EXIF, XMP) |
+| `upload_chunk` | `{ offset, total, data }`: `data` is the base64 of bytes `offset…` of a photo of `total` bytes; in order, offset 0 starts a new photo | – (an error when the chunk does not continue the upload, is not base64 or goes past `total`; the upload then ends) |
 | `engine_info` | – | JSON: renderer (GPU name or "CPU"), why the GPU is not used, LibRaw version |
 
 - **Bytes, not paths.** The page already holds the file the user picked or dropped, so it sends
@@ -120,8 +122,72 @@ of RAW photos (`src/components/develop/nativePreview.ts`, below), and into `expo
   browser export, as they keep the browser decoder. Known difference: Dehaze measures its haze
   from the export's source instead of Develop's preview (the browser export decodes a second time
   for that), which can shift a strong Dehaze slightly.
-- Android: Tauri cannot pass raw request bodies there yet, so the adapter is off on Android and
-  the WebAssembly decoder is used.
+- **On Android** the page uses the same engine, with one difference in how the photo travels
+  (next section).
+
+### Android: how photos reach the engine
+
+Android's web view gives the app no request bodies, so the raw body `open_photo` and
+`export_photo` take elsewhere cannot exist there. What Tauri 2.13.1 does on Android, read from its
+source (`~/.cargo/registry/src/*/`: tauri 2.13.1, wry 0.58.2):
+
+- **Requests have no body.** wry builds every request the web view intercepts with an empty body
+  (`wry/src/android/binding.rs:177`, `body(Vec::new())`): `WebResourceRequest` has none. Tauri's
+  IPC script therefore never uses its custom protocol for invokes on Android
+  (`tauri/scripts/ipc-protocol.js:19-20`) but sends each invoke as a JSON string through
+  `window.ipc.postMessage` (line 84), where a `Uint8Array` becomes an array of numbers
+  (`process-ipc-message-fn.js:26-29`). wry's listener takes string messages only and drops
+  `ArrayBuffer` ones (`wry/src/android/kotlin/Ipc.kt:17-27`); it passes them to Rust as a Java
+  string on one background thread (`binding.rs:408-433`). Headers do arrive (the invoke's
+  `options.headers`, `tauri/src/ipc/protocol.rs:227-234, 299-307`). Tauri's own advice is base64
+  strings (`tauri/src/ipc/mod.rs:54-56`).
+- **Responses keep their raw bytes.** A command's raw `tauri::ipc::Response` to a postMessage
+  invoke goes through a channel (`protocol.rs:390-407`): above 1 KiB the bytes are queued and the
+  page fetches them over the IPC custom protocol, the one request Android lets through
+  (`ipc-protocol.js:27`, `tauri/src/ipc/channel.rs:421-443`), and gets an `ArrayBuffer`. wry hands
+  the web view a response body as a Java byte array (`binding.rs:257-261`). So preview pixels,
+  frames and exported files work on Android as they are, at the cost of one extra fetch each.
+  `Channel`s from Rust to the page use the same path (`channel.rs:292-321`).
+- **Custom URI schemes** (`register_asynchronous_uri_scheme_protocol`) get GET and POST requests
+  on Android, also without body, and wry waits at most 30 s for their answer
+  (`wry/src/android/mod.rs:37, 296-300`); they are outside Tauri's command permissions, so any
+  frame of the page could call them.
+
+The transport: **the photo goes in base64 chunks of 4 MiB** (`upload_chunk`), then `open_photo` or
+`export_photo` is called without a body and takes it from the window's upload (`src/upload.rs`).
+`nativeEngine.ts` encodes each chunk while the one before travels, with `Uint8Array.toBase64`
+(Chrome 140 and later) or the web view's data URL encoder before that. Rust checks every chunk
+(in order, valid base64, not past the announced size, at most pe-raw's 2 GiB) and allocates the
+announced size once, failing cleanly when memory is short; any refused chunk ends the upload, so a
+photo with a gap is never opened. The commands stay guarded by the same permissions, and nothing
+new is reachable from outside the app. The other options, and why not:
+
+- *Arrays of numbers in JSON* (what a `Uint8Array` becomes): about 3.6 characters per byte and a JSON
+  value per byte in Rust, hundreds of MB for one RAW.
+- *A custom URI scheme*: no body either; the bytes would have to ride in URLs or headers, outside
+  the permissions.
+- *Rust reads the file itself*: needs a native file picker (dialog plugin, `content://` URIs read
+  through Android's ContentResolver) and a scope that only lets through what the user picked,
+  while the page already holds the bytes (imports, the catalogue in IndexedDB, dropped files).
+- *A loopback HTTP server*: needs the `INTERNET` permission (T16 wants to drop it), and every app
+  on the phone can connect to `127.0.0.1`; a per-launch token and an Origin check would be the only
+  protection, for a gain the measurements below do not ask for.
+- *An `ArrayBuffer` web message listener of our own* (androidx.webkit can deliver them on newer
+  web views): binary, but Kotlin and JNI code outside Tauri's permissions that cannot be built in
+  this environment. The open option if phones show the upload as the bottleneck.
+
+The same code path runs on desktop (chunks over the custom protocol instead of postMessage), so it
+is tested here: `NEXT_PUBLIC_NATIVE_UPLOAD=chunks` at build time makes the page upload in chunks
+everywhere (a test switch, not a setting), and the smoke test then checks that Develop and the
+export dialog do (see `tests/tauri/smoke.mjs`). The smoke test always checks the commands directly.
+At run time on Android: the CI job `emulator` (`.github/workflows/app-android.yml`) installs an
+x86_64 debug APK on the Android emulator and runs `tests/android/engine-check.mjs`, which drives
+the app's web view over the DevTools protocol: upload, decode, preview pixels, frames and a
+full-size export, timed against LibRaw WebAssembly in the same web view. Without an NDK, the Rust
+side can still be type-checked for Android (`cargo check --target aarch64-linux-android`) with a
+stand-in C compiler (`CC_aarch64_linux_android`/`CXX_aarch64_linux_android` set to a script that
+writes empty objects for `-c` and passes everything else to `clang`); LibRaw's C++ is then not
+compiled, so only CI proves the APK.
 
 **Why `src-tauri` is not a member of the `native/` workspace.** The Tauri CLI expects `src-tauri`
 to be its own Cargo project (its `Cargo.lock`, `target/` and release profile), and `native/`
@@ -134,7 +200,12 @@ Without the RAW samples (`npm run fixtures`) the RAW test in `src/engine.rs` pri
 
 **Measured** (Linux container, 4 cores, llvmpipe, Canon 5D Mark II CR2, same web view; the smoke
 test prints these): Develop decode (half size, 1409 × 938) 0.9 s through the engine vs 1.0–1.2 s
-with WebAssembly. Develop's preview, Exposure slider in the app's window (1280 × 800), RAW defaults,
+with WebAssembly. Android's upload (26.4 MB RAW, desktop web view, app built with chunks, idle
+machine, 3 alternating rounds): raw body + open 718–743 ms; base64 chunks 162–195 ms (encoding
+6–7 ms) + open 664–670 ms, so 100–130 ms more in all. Develop's decode through chunks 0.98 s.
+On the Rust side, base64 of 26 MB decodes in 30–36 ms and a 5.6 MB chunk message parses in 3 ms
+(serde_json); `Uint8Array.toBase64` in Chrome 158 encodes it in about 30 ms, the data URL encoder
+in about 170 ms. Develop's preview, Exposure slider in the app's window (1280 × 800), RAW defaults,
 idle machine, medians of 4 interleaved rounds each:
 
 | Preview | Frame | Slider tick → frame | Drag | Longest gap | `render_preview`: render + transfer |
@@ -286,3 +357,7 @@ workflow generates it and uploads it as the artefact `ios-xcode-project`.
   visible part when zoomed in, and a transport without WebKitGTK's 8 KiB chunks.
 - Android, Windows, macOS and iOS builds exist only in CI (this build machine has no Android SDK,
   MSVC or Xcode) and are unproven until those workflows have passed; Linux is also tested locally.
+- Android: the upload's cost on a real phone (postMessage of 5.6 MB strings, Java strings, JNI) is
+  measured only by the emulator job; if it is large, an `ArrayBuffer` web message listener (above)
+  would send the bytes without base64. Frames come back with one extra fetch each: measure the
+  preview's frame rate on a phone (T34).

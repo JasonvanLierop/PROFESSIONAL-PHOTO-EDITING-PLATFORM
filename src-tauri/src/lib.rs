@@ -13,6 +13,7 @@
 mod commands;
 mod engine;
 mod export;
+mod upload;
 
 use std::collections::HashMap;
 
@@ -35,6 +36,7 @@ pub fn run() {
             commands::render_preview,
             commands::prepare_export,
             commands::export_photo,
+            commands::upload_chunk,
             commands::engine_info
         ])
         .on_window_event(|window, event| {

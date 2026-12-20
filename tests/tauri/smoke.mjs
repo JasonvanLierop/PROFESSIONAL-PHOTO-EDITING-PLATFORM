@@ -13,6 +13,13 @@
 // do yet), and the Export dialog exports it in Rust (checked byte by byte, timed against the
 // browser export, which it must match). Uses the WebDriver protocol over fetch, so it needs no test
 // framework. Writes a screenshot to test-results/tauri-smoke.png.
+//
+// Android's way of sending photos (base64 chunks, as its web view sends no request bodies): the
+// commands are always checked directly; with an app built with NEXT_PUBLIC_NATIVE_UPLOAD=chunks,
+// and the same variable set for this test, the interface sends every photo that way too:
+//
+//   NEXT_PUBLIC_NATIVE_UPLOAD=chunks npm run tauri:build -- --no-bundle
+//   NEXT_PUBLIC_NATIVE_UPLOAD=chunks npm run test:tauri
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,6 +30,8 @@ const root = fileURLToPath(new URL("../..", import.meta.url));
 const RAW = path.join(root, "tests/fixtures/raw/canon-5d-mark-ii.cr2");
 const binary = path.join(root, "src-tauri/target/release", process.platform === "win32" ? "photo-editor.exe" : "photo-editor");
 const DRIVER = "http://127.0.0.1:4444";
+/** The interface uploads photos in chunks, as on Android (see the top of this file). */
+const CHUNKED = process.env.NEXT_PUBLIC_NATIVE_UPLOAD === "chunks";
 
 // A fresh catalog for every run: on Linux the web view keeps its data under XDG_DATA_HOME.
 const dataHome = mkdtempSync(path.join(tmpdir(), "tauri-smoke-"));
@@ -142,7 +151,37 @@ async function checkRustEngine() {
     const header = (buffer) => [new DataView(buffer).getUint32(0, true), new DataView(buffer).getUint32(4, true)];
     const unsupported = await invoke('render_preview', { photo: photo.id, settings: { retouch: [{ kind: 'heal' }] }, downscale: 1 });
     const notAllowed = await invoke('plugin:window|close').then(() => 'allowed', (e) => String(e));
-    const badRequest = await invoke('open_photo', { path: '/etc/passwd' }).then(() => 'accepted', (e) => String(e));
+    // The same RAW as Android sends it (src/lib/nativeEngine.ts): base64 chunks of 4 MiB, then
+    // open_photo without a body; timed against the raw body, alternately, both decoders warm.
+    const headers = { 'x-photo-kind': 'raw', 'x-max-size': '2560' };
+    const viaBody = async () => {
+      const start = performance.now();
+      await invoke('open_photo', bytes, { headers });
+      return { openMs: performance.now() - start };
+    };
+    const viaChunks = async () => {
+      const chunk = 4 << 20;
+      let encodeMs = 0;
+      const start = performance.now();
+      for (let offset = 0; offset < bytes.length; offset += chunk) {
+        const encoding = performance.now();
+        const data = bytes.subarray(offset, offset + chunk).toBase64();
+        encodeMs += performance.now() - encoding;
+        await invoke('upload_chunk', { offset, total: bytes.length, data });
+      }
+      const uploadMs = performance.now() - start;
+      const opened = await invoke('open_photo', {}, { headers });
+      return { encodeMs, uploadMs, openMs: performance.now() - start - uploadMs, size: opened.previewWidth + '×' + opened.previewHeight };
+    };
+    const rounds = [];
+    for (let i = 0; i < 3; i++) rounds.push({ body: await viaBody(), chunks: await viaChunks() });
+    const failure = (promise) => promise.then(() => 'accepted', (e) => String(e));
+    const noBody = { headers: { 'x-photo-kind': 'raw' } };
+    await invoke('upload_chunk', { offset: 0, total: 6, data: 'AAAA' });
+    const outOfOrder = await failure(invoke('upload_chunk', { offset: 4, total: 6, data: 'AAAA' }));
+    await invoke('upload_chunk', { offset: 0, total: 6, data: 'AAAA' });
+    const incomplete = await failure(invoke('open_photo', {}, noBody));
+    const badRequest = await failure(invoke('open_photo', { path: '/etc/passwd' }, noBody));
     // For comparison: the browser build's decoder (LibRaw WebAssembly, settings of rawDecoder.ts).
     const { default: LibRaw } = await import('/vendor/libraw/index.js');
     const raw = new LibRaw();
@@ -151,7 +190,8 @@ async function checkRustEngine() {
     await raw.imageData();
     const wasmMs = performance.now() - t;
     raw.dispose();
-    return { photo, openMs, pixelsMs, wasmMs, pixelBytes: pixels.byteLength, frameBytes: frame.byteLength, frameSize: header(frame), halfSize: header(half), unsupported, renderMs, info, notAllowed, badRequest };`);
+    const upload = { rounds, outOfOrder, incomplete };
+    return { photo, openMs, pixelsMs, wasmMs, pixelBytes: pixels.byteLength, frameBytes: frame.byteLength, frameSize: header(frame), halfSize: header(half), unsupported, renderMs, info, notAllowed, badRequest, upload };`);
   if (typeof direct === "string") throw new Error(direct);
   const { photo, info } = direct;
   console.log(`     engine: ${info.renderer}${info.gpuProblem ? ` (GPU: ${info.gpuProblem})` : ""}, LibRaw ${info.librawVersion}`);
@@ -165,6 +205,12 @@ async function checkRustEngine() {
   check("render_preview names the settings Rust cannot do yet", direct.unsupported, (u) => Array.isArray(u) && u.join() === "retouch");
   check("other commands are not allowed", direct.notAllowed, (e) => /not allowed/i.test(e));
   check("open_photo takes bytes, not paths", direct.badRequest, (e) => /expects the photo's bytes/.test(e));
+  const { upload } = direct;
+  const each = (pick) => upload.rounds.map((r) => pick(r).toFixed(0)).join(", ");
+  console.log(`     the same RAW again, open as the raw body: ${each((r) => r.body.openMs)} ms; in base64 chunks (Android's way): upload ${each((r) => r.chunks.uploadMs)} ms (encoding ${each((r) => r.chunks.encodeMs)} ms) + open ${each((r) => r.chunks.openMs)} ms`);
+  check("open_photo opens a photo uploaded in chunks", upload.rounds[0].chunks.size, `${photo.previewWidth}×${photo.previewHeight}`);
+  check("upload_chunk refuses a chunk out of order", upload.outOfOrder, (e) => /does not continue the upload \(at byte 3\)/.test(e));
+  check("open_photo refuses an incomplete upload", upload.incomplete, (e) => /incomplete: 3 of 6 bytes/.test(e));
 
   // The interface: import the RAW and open it in Develop, which decodes it through the engine.
   await run("document.querySelector('[data-testid=start-import]').click()");
@@ -172,9 +218,10 @@ async function checkRustEngine() {
   await closeImportReport();
   await run("document.querySelector('[data-testid=photo-tile][title$=\".cr2\"]').dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); return true");
   await waitFor("Develop to decode the RAW in Rust", "return performance.getEntriesByName('nativeEngine.decode').length > 0 && !!document.querySelector('[data-testid=develop-canvas]')", 120_000);
-  const decode = await run("return performance.getEntriesByName('nativeEngine.decode')[0].duration");
-  console.log(`     Develop: RAW decoded by the Rust engine in ${decode.toFixed(0)} ms (open + transfer)`);
+  const { decode, uploads } = await run("return { decode: performance.getEntriesByName('nativeEngine.decode')[0].duration, uploads: performance.getEntriesByName('nativeEngine.upload').map((e) => e.duration) }");
+  console.log(`     Develop: RAW decoded by the Rust engine in ${decode.toFixed(0)} ms (open + transfer${CHUNKED ? `, of which ${uploads[0]?.toFixed(0)} ms the upload in chunks` : ""})`);
   check("Develop decodes the RAW in Rust", decode > 0, true);
+  check(CHUNKED ? "Develop uploads the RAW in chunks (Android's way)" : "Develop sends the RAW as the raw body", uploads.length, CHUNKED ? 1 : 0);
   await checkNativePreview();
 
   await checkNativeExport();
@@ -277,13 +324,14 @@ async function checkNativeExport() {
     return true;`);
 
   const native = await exportThroughDialog(1);
-  const { info, nativeMs, decodes } = await run(`
+  const { info, nativeMs, decodes, uploads } = await run(`
     const bytes = (await downloads[0]).bytes;
     ${jpegInfo}
-    return { info: jpegInfo(bytes), nativeMs: performance.getEntriesByName('nativeEngine.export').at(-1)?.duration, decodes: performance.getEntriesByName('nativeEngine.decode').length };`);
+    return { info: jpegInfo(bytes), nativeMs: performance.getEntriesByName('nativeEngine.export').at(-1)?.duration, decodes: performance.getEntriesByName('nativeEngine.decode').length, uploads: performance.getEntriesByName('nativeEngine.upload').length };`);
   console.log(`     export (full-size JPEG) through the Rust engine: ${native.toFixed(0)} ms in the dialog, ${nativeMs?.toFixed(0)} ms for the engine call`);
   check("the Export dialog exports the RAW in Rust", nativeMs > 0, true);
   check("no pixels crossed the IPC for it", decodes, 1);
+  if (CHUNKED) check("the export uploads the RAW in chunks too", uploads, 2);
   check("exported file is a full-size JPEG", `${info.magic} ${info.width}×${info.height}`, (v) => v === "ffd8ff 5634×3752");
   check("JPEG has an ICC profile and the camera in EXIF", `${info.icc} ${info.camera}`, "true true");
   check("JPEG size is plausible", info.size, (n) => n > 1e6 && n < 3e7);
