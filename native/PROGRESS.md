@@ -39,11 +39,14 @@ updates it. How we work: [../docs/WORKING_METHOD.md](../docs/WORKING_METHOD.md) 
 | T22 | Develop preview in the app rendered by the Rust engine (`render_preview` with photo id + whole-factor downscale; the page falls back to WebGL for settings Rust cannot do) | M3 | agent | done: fit view 64 ms per slider tick vs 139 ms WebGL (22.9 vs 8.1 fps, llvmpipe); same frame size a tie; frames are display-sized because the IPC transfer, not the render, is the cost. Found the Linux app never used WebGL (probe on OffscreenCanvas only), fixed for preview and export (#25). Open: T34 |
 | T23 | Masks / local adjustments in pe-develop: linear, radial, brush, colour + luminance range, AI selections (planes by target as input), add/subtract/intersect, invert, opacity, all 10 local sliders, overlay | M3 | agent | done: 108 golden cases CPU vs TS diff 0; GPU vs CPU ≤ 1.3e-5; real CR3 with 4 masks ≤ 1 code value; `unsupported_settings` now takes the AI planes. Windows FXC failed on `switch` inside the mask loops (#23): rewritten as if/else, green on DX12 WARP |
 | T27 | Wire pe-export into the Tauri app (export command; keeps full-size pixels in Rust, fixes the slow 127 MB IPC transfer from T12) and add the IJG credit to the licence page | M2 | agent | done: RAW exports in the app go through Rust (full size 15.6 s vs 31.6 s via the browser, no 127 MB IPC); `prepare_export` sends only watermark, AI masks, retouch and background to the browser; Auto WB/CA measured before downscaling; About dialog with IJG/LibRaw credits |
-| W1 | GitHub PR #21 (fork, memory fixes #1–#5) reviewed and tested; waiting for the owner's OK to merge into claude/photo-editing-platform | web | boss | waiting for owner |
+| W1 | GitHub PR #21 (fork, memory fixes #1–#5, benchmark #19, vendor check #15, macOS e2e #17, folder import #22) | web | boss | done: re-reviewed after 3 new commits (check, vitest 490, browser 4, e2e 79/0 failed), merged into claude/photo-editing-platform (fc80d2c) with the owner's OK |
 | W2 | GitHub #22: dropped folders open files one at a time (slow big imports, flaky 30 s test) | web | agent | done: 32 files opened at once, limit and order exact; 20000-photos test 22.7 s → 1 s; real Chromium 5000 files 2.1 → 1.4 s; new browser test with real folder entries |
+| W3 | One mainline: merge claude/photo-editing-platform into claude/rust-poc regularly, so the app gets the web fixes (#20 targets the desktop app on this branch) | web | boss | done for fc80d2c: 7 conflicts resolved (kept W2's folder import), lint/typecheck, vitest 535, browser 5, e2e 79/0 failed |
+| W4 | GitHub #26: pe-catalog relink keeps the old library folder; import tests fail on Windows | M4 | agent | in progress |
+| W5 | #20 next on this branch: #16 CI for the web tests, #6 histogram readback per slider step, #8 free the full-res image after zoom-out, #7 export peak memory | web | agent | todo |
 | T24 | Creative effects in pe-develop: glow, halation, soft focus, light leak, flare, duotone, tilt-shift | M3 | agent | done: 24 new golden cases (132 total) CPU vs TS diff 0 incl. light buffers; GPU vs CPU ≤ 4.7e-6 (≤ 9.4e-5 resampled 1200×800 with masks + crop); new entry point `light_downsample`, FXC-safe (no switch) |
 | T25 | Auto white balance and auto CA (`measureLateralCa`) in Rust | M3 | agent | done: measured once per source (`AutoAnalysis`), exact match with TS; planted CA found within one search step; serde_json `float_roundtrip` fixes a 1-ulp settings parse |
-| T26 | Retouch (heal/clone) and background (subject keep/replace/blur) in Rust | M3/M5 | agent | in progress (agent) |
+| T26 | Retouch (heal/clone/remove/red eye) and background (keep/remove/colour/blur) in Rust | M3/M5 | agent | done: CPU vs TS diff 0 (14 new golden cases, 132 old byte-identical), GPU vs CPU ≤ 2.4e-5, tiles == one piece; patch cache: slider step with spots costs 0 ms, moved heal spot 0.4 ms; the app preview keeps heal spots in Rust (smoke test). Open: subject plane not passed to Rust yet (background falls back), export drops alpha, CPU copy while spots exist |
 | T17 | Expose the new develop settings (detail, effects, colour, grading, …) through pe-ffi `Adjustments`, or better: accept the DevelopSettings JSON like pe-cli | M2 | agent | todo |
 | T18 | Faster GPU blurs: workgroup shared memory, separable passes, half-precision intermediates; target < 16 ms per 2560 px frame on a real GPU | G2 | agent | todo |
 | T16 | After the first app-apple run, commit the generated `src-tauri/gen/apple`; drop the unneeded Android `INTERNET` permission if the local app works without it | M1 | boss | todo: CI regenerates the project each run; artefact downloads are blocked in this environment (blob storage host), so the owner or a Mac session commits it |
@@ -156,6 +159,13 @@ One entry per finished task: what went well, what not, what changes.
   bugs (relink to the wrong original, a broken history chain, a misleading sidecar version error).
   A typed filter tree compiled to fixed SQL with bound parameters keeps user text out of SQL by
   construction. Next time: plan the metadata source first, import is only as good as its data.
+
+- **T26 (retouch in Rust).** Exactness with the TypeScript needed V8's own cos/sin, number
+  formatting and rounding; one function (`**`) could not be matched bit for bit and is documented
+  instead. Lesson for the boss: a feature moving into Rust changes what the app's smoke test
+  expects (retouch no longer falls back), so merges must run the smoke test, not only unit tests.
+- **W3 (one mainline).** Two branches had fixed the same issue (#22) independently; regular
+  merges of the default branch into the app branch avoid such double work and keep conflicts small.
 
 ## Phase A details
 
