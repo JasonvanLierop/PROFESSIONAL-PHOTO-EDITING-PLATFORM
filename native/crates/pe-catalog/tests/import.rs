@@ -3,7 +3,7 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use common::*;
 use pe_catalog::{AlbumKind, FileInfo, FileKind, FileType, Filter, ImportOptions, ImportProgress, PhotoMetadata, PhotoQuery, RawFormat, SortKey};
@@ -131,15 +131,23 @@ fn a_moved_folder_is_followed_when_imported_again() {
     jpeg(&dir.join("old/a.jpg"), 1);
     jpeg(&dir.join("old/b.jpg"), 2);
     let catalog = catalog(&dir);
-    let ids = catalog.import(&[dir.join("old")], &ImportOptions::default(), &mut no_progress).unwrap().imported;
+    let mut ids = catalog.import(&[dir.join("old")], &ImportOptions::default(), &mut no_progress).unwrap().imported;
     catalog.set_rating(&ids, 5).unwrap();
+    ids.push(catalog.create_virtual_copy(&ids[0]).unwrap().id);
 
     fs::rename(dir.join("old"), dir.join("new")).unwrap();
     let report = catalog.import(&[dir.join("new")], &ImportOptions::default(), &mut no_progress).unwrap();
     assert_eq!(report.relinked, [dir.join("new/a.jpg"), dir.join("new/b.jpg")]);
     assert!(report.imported.is_empty());
-    let photos = catalog.photos(&ids).unwrap();
-    assert!(photos.iter().all(|p| p.rating == 5 && !p.missing && p.path.contains("/new/")), "{photos:?}");
+
+    // The photos and the copy keep their data and move to the new folder, everywhere.
+    let photos: Vec<_> = catalog.photos(&ids).unwrap().into_iter().map(|p| (PathBuf::from(p.path), p.folder, p.rating, p.missing)).collect();
+    let moved = |name: &str| (dir.join("new").join(name), "new".to_string(), 5, false);
+    assert_eq!(photos, [moved("a.jpg"), moved("b.jpg"), moved("a.jpg")]);
+    assert_eq!(catalog.folders().unwrap(), ["new"]);
+    let count = |filter: Filter| catalog.count(&PhotoQuery { filter, ..PhotoQuery::default() }).unwrap();
+    assert_eq!((count(Filter::Folder { path: "new".into() }), count(Filter::Folder { path: "old".into() })), (3, 0));
+    assert_eq!((count(Filter::Search { text: "new".into() }), count(Filter::Search { text: "old".into() })), (3, 0));
 }
 
 #[test]
@@ -186,14 +194,17 @@ fn import_options_and_the_metadata_reader_fill_the_new_photos() {
 #[test]
 fn odd_file_names_import_and_search_like_any_other() {
     let dir = TempDir::new("import-odd-names");
-    let names = [
-        "quote's \"double\".jpg",
-        "x'); DROP TABLE photos; --.jpg",
-        "émoji 📷 Ünïcödé.jpg",
-        "line\nbreak.jpg",
-        "%_wildcards_%.jpg",
-        &format!("{}.jpg", "long".repeat(60)),
+    let mut names = vec![
+        "quote's 'single'.jpg".to_string(),
+        "x'); DROP TABLE photos; --.jpg".into(),
+        "émoji 📷 Ünïcödé.jpg".into(),
+        "%_wildcards_%.jpg".into(),
+        format!("{}.jpg", "long".repeat(60)),
     ];
+    // Windows refuses double quotes and control characters in file names; Unix takes them.
+    if cfg!(unix) {
+        names.extend(["quote's \"double\".jpg".into(), "line\nbreak.jpg".into()]);
+    }
     for (seed, name) in names.iter().enumerate() {
         jpeg(&dir.join("odd").join(name), seed as u32);
     }
@@ -208,9 +219,9 @@ fn odd_file_names_import_and_search_like_any_other() {
     assert_eq!(report.imported.len(), names.len());
     assert_eq!(report.failed.len(), usize::from(cfg!(target_os = "linux")));
 
-    for name in names {
-        let photos = catalog.query(&PhotoQuery { filter: Filter::Search { text: name.into() }, ..PhotoQuery::default() }).unwrap();
-        assert!(photos.iter().any(|p| p.file_name == name), "search for {name:?} found {:?}", ids(&photos));
+    for name in &names {
+        let photos = catalog.query(&PhotoQuery { filter: Filter::Search { text: name.clone() }, ..PhotoQuery::default() }).unwrap();
+        assert!(photos.iter().any(|p| p.file_name == *name), "search for {name:?} found {:?}", ids(&photos));
     }
     let wildcard = Filter::Text { field: pe_catalog::TextField::FileName, op: pe_catalog::TextOp::Contains, value: "%".into() };
     let found = catalog.query(&PhotoQuery { filter: wildcard, ..PhotoQuery::default() }).unwrap();

@@ -157,11 +157,12 @@ pub enum SidecarStatus {
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Writes `bytes` to `path` atomically, but only while the file there is absent or has the
-/// hash `known` (the catalogue's own sidecar); with `force` any file is replaced.
+/// hash `known` (the catalogue's own sidecar); with `force` any file is replaced. A folder
+/// there is never replaced (whether a rename may replace an empty folder differs by platform).
 fn write_owned(path: &Path, bytes: &[u8], known: Option<&str>, force: bool) -> Result<()> {
     let check = || -> Result<()> {
         if force {
-            return Ok(());
+            return if path.is_dir() { Err(Error::InvalidInput(format!("{} is a folder", path.display()))) } else { Ok(()) };
         }
         match read_sidecar(path) {
             Ok(None) => Ok(()),
@@ -418,6 +419,7 @@ mod tests {
         // A folder in the way is never replaced either.
         fs::create_dir(dir.join("b.jpg.pepedit")).unwrap();
         assert!(write_owned(&dir.join("b.jpg.pepedit"), b"x", None, false).is_err());
+        assert!(write_owned(&dir.join("b.jpg.pepedit"), b"x", None, true).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

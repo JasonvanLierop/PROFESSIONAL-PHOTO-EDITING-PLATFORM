@@ -119,7 +119,8 @@ and `IMG_0001.JPG` never share one, and Lightroom's `.xmp` files are never touch
   (`write_sidecar(id, force: true)`).
 - **Atomic writes**: a temporary file in the same folder (`.<name>.<pid>-<n>.tmp`, opened with
   `create_new`), `fsync`, ownership checked again, then renamed over the old one. A failed write
-  removes the temporary file and leaves the old sidecar as it was.
+  removes the temporary file and leaves the old sidecar as it was. A folder in the sidecar's
+  place is never replaced, not even with `force`.
 - **Reading at import**: a new file's sidecar is applied while importing it (ratings, keywords,
   edits, snapshots, and its virtual copies are recreated). An unreadable sidecar, one for another
   version of the file (`quickHash` differs) or a bad entry gives a warning in the import report;
@@ -133,7 +134,8 @@ macOS `._name`) and links to folders are skipped. For each file:
 
 - a known path with the same size and modification time: unchanged (not even read);
 - a known path whose content changed: its record is updated, the photos keep their edits;
-- the same content as an original whose path is gone: that original moved; it is relinked;
+- the same content as an original whose path is gone: that original moved; it is relinked (see
+  below);
 - the same content as an original that still exists: a duplicate, skipped (`skip_duplicates`);
 - otherwise a new photo, with the folder relative to the imported folder's parent, the metadata
   from `options.metadata_reader`, the import keywords/album/artist/copyright, and its sidecar.
@@ -146,6 +148,11 @@ error stops an import. Paths that are not valid Unicode are refused per file.
 missing originals in a folder by size and quick hash (file names decide between equal files;
 what stays ambiguous is listed, not guessed); `relink(id, path)` does it for one photo after
 checking the content.
+
+A relinked original takes all its photos (virtual copies too) to the library folder a fresh
+import of the new path gives: relative to the parent of the imported folder (import) or of the
+searched folder (`relink_folder`), and the name of the file's own folder for `relink` by hand
+(as when that one file is imported). Folder filters, the folder list and search follow.
 
 ## Migration plan from IndexedDB
 

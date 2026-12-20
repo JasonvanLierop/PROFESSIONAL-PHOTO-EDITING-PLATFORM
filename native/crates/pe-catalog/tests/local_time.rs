@@ -1,11 +1,21 @@
 //! Photos without a capture date sort and filter by their import time as local wall-clock
-//! time (`captureTime` in query.ts). A test binary of its own, with one test, because it sets
-//! the time zone of the process before anything reads it.
+//! time (`captureTime` in query.ts).
+//!
+//! SQLite asks the C runtime for local time, which takes the time zone from the environment
+//! the process started with: Windows' runtime never sees a later change. So the test runs
+//! again in a child process started with `TZ` set, in a test binary of its own.
 
 mod common;
 
+use std::process::Command;
+
 use common::*;
 use pe_catalog::{Filter, NumberField, NumberOp, PhotoMetadata, PhotoQuery, PhotoRecord, SortKey, TextField, TextOp};
+
+/// UTC+14 (POSIX sign rules, which Windows follows too): far from UTC, so the instant and the
+/// wall clock differ in date.
+const TZ: &str = "KIR-14";
+const TEST: &str = "filters_by_camera_name_and_capture_day_with_the_import_time_as_local_time";
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -14,8 +24,12 @@ const JUNE_15: i64 = 1_718_409_600_000;
 
 #[test]
 fn filters_by_camera_name_and_capture_day_with_the_import_time_as_local_time() {
-    // UTC+14 (POSIX sign rules): far from UTC, so the instant and the wall clock differ in date.
-    std::env::set_var("TZ", "KIR-14");
+    if std::env::var("TZ").as_deref() != Ok(TZ) {
+        let child = Command::new(std::env::current_exe().unwrap()).args(["--exact", TEST]).env("TZ", TZ).output().unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && output.contains("1 passed"), "{output}{}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
     let dir = TempDir::new("local-time");
     let catalog = catalog(&dir);
     let add = |name: &str, metadata: PhotoMetadata, imported_at: Option<i64>, deleted_at: Option<i64>| {
