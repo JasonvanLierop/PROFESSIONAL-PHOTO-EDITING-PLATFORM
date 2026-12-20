@@ -54,17 +54,17 @@ export async function collectFromDataTransfer(dt: DataTransfer): Promise<Collect
     .filter((e): e is FileSystemEntry => !!e);
   if (entries.length === 0) return collectFromFileList(dt.files);
 
+  // Step 1: walk the folders in order (cheap) and note the photos to open, without opening them.
+  // Names are decided first: files that are not imported are never opened.
   const out = emptySelection();
+  const photos: { entry: FileSystemFileEntry; name: string }[] = [];
+  // Folders that could not be listed completely, with how many photos the walk had met before.
+  const unreadableFolders: { name: string; photosBefore: number }[] = [];
   const walk = async (entry: FileSystemEntry, path: string): Promise<void> => {
     const name = path ? `${path}/${entry.name}` : entry.name;
     if (entry.isFile) {
-      // Decided by name first: files that are not imported are never opened.
-      if (!accept(entry.name)) return void out.skipped.push(name);
-      if (out.files.length >= MAX_FILES) return void out.overLimit.push(name);
-      // A file that cannot be read (removed meanwhile, no permission) is listed, not fatal.
-      const file = await new Promise<File>((resolve, reject) => (entry as FileSystemFileEntry).file(resolve, reject)).catch(() => undefined);
-      if (file) out.files.push({ name, blob: file });
-      else out.unreadable.push(name);
+      if (accept(entry.name)) photos.push({ entry: entry as FileSystemFileEntry, name });
+      else out.skipped.push(name);
       return;
     }
     if (entry.isDirectory) {
@@ -73,7 +73,8 @@ export async function collectFromDataTransfer(dt: DataTransfer): Promise<Collect
       for (;;) {
         const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject)).catch(() => undefined);
         if (!batch) {
-          out.unreadable.push(`${name}/`); // the rest of this folder could not be listed
+          // The rest of this folder could not be listed.
+          unreadableFolders.push({ name: `${name}/`, photosBefore: photos.length });
           break;
         }
         if (batch.length === 0) break;
@@ -82,7 +83,59 @@ export async function collectFromDataTransfer(dt: DataTransfer): Promise<Collect
     }
   };
   for (const entry of entries) await walk(entry, "");
+
+  // Step 2: open the photos, OPEN_AT_ONCE at a time, in order. A file that cannot be read
+  // (removed meanwhile, no permission) is listed, not fatal, and does not count towards the limit.
+  const opened = await openInOrder(photos.map((p) => p.entry));
+  // Unreadable files and folders are listed in the order the walk met them, as before.
+  const unreadable: { name: string; order: number }[] = unreadableFolders.map((f) => ({ name: f.name, order: f.photosBefore - 0.5 }));
+  opened.forEach((file, i) => {
+    if (file) out.files.push({ name: photos[i].name, blob: file });
+    else unreadable.push({ name: photos[i].name, order: i });
+  });
+  out.unreadable = unreadable.sort((a, b) => a.order - b.order).map((u) => u.name);
+  out.overLimit.push(...photos.slice(opened.length).map((p) => p.name));
   return out;
+}
+
+/** How many dropped files are opened at the same time. */
+const OPEN_AT_ONCE = 32;
+
+/**
+ * Opens file entries in order with a bounded pool, and stops starting new ones once enough are
+ * open or opening to reach MAX_FILES: so exactly the photos a one-by-one walk would take are
+ * opened, and none beyond the limit. Element `i` is the File, or undefined when it could not be
+ * read; entries past the end of the result were never opened (over the limit).
+ */
+async function openInOrder(entries: FileSystemFileEntry[]): Promise<(File | undefined)[]> {
+  const files: (File | undefined)[] = [];
+  let next = 0;
+  let succeeded = 0;
+  let inFlight = 0;
+  await new Promise<void>((done) => {
+    const launch = () => {
+      while (inFlight < OPEN_AT_ONCE && next < entries.length && succeeded + inFlight < MAX_FILES) {
+        const index = next++;
+        inFlight++;
+        new Promise<File>((resolve, reject) => entries[index].file(resolve, reject))
+          .then((file) => {
+            files[index] = file;
+            succeeded++;
+          })
+          .catch(() => {
+            files[index] = undefined;
+          })
+          .finally(() => {
+            inFlight--;
+            launch();
+          });
+      }
+      if (inFlight === 0) done();
+    };
+    launch();
+  });
+  files.length = next;
+  return files;
 }
 
 /** What the dialog says about a selection, besides the photos it holds. */
