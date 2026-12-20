@@ -37,6 +37,11 @@
 | flate2 1.1 (with miniz_oxide: MIT, Zlib or Apache-2.0) | MIT or Apache-2.0 | Tests only (pe-raw): writing deflate-compressed DNGs. Also used inside the png and tiff crates |
 | libfuzzer-sys 0.4 (with arbitrary 1.5) | libfuzzer-sys: (MIT or Apache-2.0) and NCSA for the bundled libFuzzer (LLVM); arbitrary: MIT or Apache-2.0 | Fuzzing only (`native/fuzz`, its own workspace): never part of a build that ships |
 | image-webp 0.2 (through `image`) | MIT or Apache-2.0 | Tests only: decoding exported WebP |
+| SQLite 3.55.0 (bundled in the `libsqlite3-sys` 0.41 crate and compiled into the binary) | Public domain (the "blessing" in its source; no notice required) | The photo catalogue (`pe-catalog`), with its FTS5 full-text index |
+| rusqlite 0.44, libsqlite3-sys 0.41 | MIT | SQLite bindings (catalogue) |
+| hashlink 0.12, fallible-iterator 0.3, fallible-streaming-iterator 0.1 (through rusqlite) | MIT or Apache-2.0 | Statement cache, row iterators |
+| blake3 1.8 (built with its `pure` feature: Rust only, no C or assembly) | CC0-1.0 or Apache-2.0 or Apache-2.0 WITH LLVM-exception | Content hashes of originals and sidecars (catalogue) |
+| constant_time_eq 0.6, cpufeatures 0.3 (through blake3) | constant_time_eq: CC0-1.0 or MIT-0 or Apache-2.0; cpufeatures: MIT or Apache-2.0 | Hash comparison, CPU feature detection |
 
 ### Reuse rules (see [REUSE.md](REUSE.md))
 

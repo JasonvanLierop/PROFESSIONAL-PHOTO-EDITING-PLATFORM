@@ -1,0 +1,18 @@
+[package]
+name = "pe-catalog"
+description = "Local photo catalogue in SQLite: photos by reference, import, search, smart collections, edits with history, sidecar files"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+# float_roundtrip: numbers in settings JSON parse to exactly the doubles JavaScript reads.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+# bundled: the same SQLite (with FTS5) on every platform, compiled by `cc`; functions: Unicode-aware
+# lower-casing for filters; cache: prepared statement cache; fallible_uint: u64 values, with an
+# error (not a wrap) above i64::MAX.
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "functions", "cache", "fallible_uint"] }
+# pure: no C or assembly in the build (simpler cross-compiles); the Rust SIMD paths stay.
+blake3 = { version = "1.8.9", features = ["pure"] }
